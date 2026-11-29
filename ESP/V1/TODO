@@ -1,0 +1,11 @@
+1. Protocol Hardening
+2. Test over UART/USB from Mac -> ESP
+3. Make ESP respond
+
+HOW::
+[ ] Host-side protocol tests
+[ ] ESP32 USB serial receiver
+[ ] Mac sends MOVE
+[ ] ESP32 decodes MOVE
+[ ] ESP32 sends REPLY
+[ ] Mac decodes REPLY

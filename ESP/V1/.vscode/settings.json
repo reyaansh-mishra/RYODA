@@ -1,0 +1,18 @@
+{
+        "idf.currentSetup": "/Users/reyaansh/.espressif/v6.1.1/esp-idf",
+        "idf.customExtraVars": {
+                "IDF_TARGET": "esp32h2"
+        },
+        "clangd.path": "/Users/reyaansh/.espressif/tools/esp-clangd/esp-21.1.3_20260408/esp-clangd/bin/clangd",
+        "clangd.arguments": [
+          "--background-index",
+          "--query-driver=**",
+          "--compile-commands-dir=/Users/reyaansh/Desktop/Projects/RYODA/V1/build"
+        ],
+        "idf.openOcdConfigs": [
+                "board/esp32h2-builtin.cfg"
+        ],
+        "idf.port": "/dev/tty.usbmodem14101",
+        "idf.flashType": "JTAG",
+        "cmake.sourceDirectory": "/Users/reyaansh/Desktop/Projects/RYODA/ESP/V1/main"
+}
