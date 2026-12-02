@@ -41,8 +41,8 @@ extern "C" void encode(const struct MESSAGE* msg, uint8_t* buffer)
         buffer[8] = (raw >> 24) & 0xFF;
 }
 
-extern "C" struct MESSAGE decode (uint8_t* src) {
-        struct MESSAGE msg;
+extern "C" struct MESSAGE decode (const uint8_t* src) {
+        struct MESSAGE msg{};
 
         msg.type        = static_cast<enum TYPE>(src[0]);
         msg.id          = ((uint32_t)src[1])       |
@@ -52,7 +52,13 @@ extern "C" struct MESSAGE decode (uint8_t* src) {
         
         switch (msg.type) {
                 case TYPE_REPLY:
-                        memcpy(&msg.status, &src[5], 4);
+                        /* payload is a 4-byte LE value; cast into the 1-byte STATUS enum.
+                         * (was memcpy(&msg.status,&src[5],4): 4-byte copy into a 1-byte field.) */
+                        msg.status = static_cast<enum STATUS>(
+                                ((uint32_t)src[5])       |
+                                ((uint32_t)src[6] << 8)  |
+                                ((uint32_t)src[7] << 16) |
+                                ((uint32_t)src[8] << 24));
                         break;
                 case TYPE_MOVE:
                         memcpy(&msg.distance, &src[5], 4);
