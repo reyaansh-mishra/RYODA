@@ -1,0 +1,12 @@
+# RYODA mac engine
+requests>=2.31
+pyserial>=3.5
+webrtcvad==2.0.10
+setuptools<81            # webrtcvad 2.0.10 imports pkg_resources; native _webrtcvad is fallback
+numpy                    # optional (faster frame_rms); engine works without it
+
+# `--use-system-mic` needs a system `ffmpeg` binary on PATH (not a pip package);
+# macOS uses AVFoundation input, Linux uses PulseAudio. Override: RYODA_MIC_FFMPEG.
+
+# optional test runner (stdlib unittest works too)
+pytest
