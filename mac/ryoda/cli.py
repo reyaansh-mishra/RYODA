@@ -1,14 +1,15 @@
 """CLI: thin orchestration. No business logic, serial protocol, prompts, or persistence here."""
 import argparse
+import sys
 
 from . import settings
 from .audio import get_wav
 from .conversation import conversation_mode, speech_conversation_mode, stream_block
 from .llm import ask_ai, build_messages, start_llm_warmup
-from .mic import SystemMicSpeechSource
+from .mic import MicError, SystemMicSpeechSource
 from .persistence import convo_file_path, load_convo, save_convo
 from .stt import transcribe
-from .uart import UARTSpeechSource
+from .uart import SerialError, UARTSpeechSource
 
 
 def main(argv=None):
@@ -28,11 +29,17 @@ def main(argv=None):
         help="EXACT SAME speech route as UART mode (persistent source + ring + VAD + half-duplex + STT + "
              "streaming conversation), but capture audio from the system microphone instead of ESP32 UART.",
     )
+    parser.add_argument(
+        "--no-preload", action="store_true",
+        help="Skip loading the model at startup; the first turn will pay the model load.",
+    )
     args = parser.parse_args(argv)
 
-    # Start loading the local LLM in the background; overlap with audio setup / user speaking.
-    # Non-blocking and failure-tolerant: app startup is not held up if Ollama is not ready.
-    _warmup_thread = start_llm_warmup()
+    # Load the local LLM in the background; overlap with audio setup / user speaking.
+    # `ask_ai` waits for this before its first POST. Non-blocking and failure-tolerant:
+    # app startup is not held up if Ollama is not ready.
+    if not args.no_preload and settings.PRELOAD:
+        start_llm_warmup()
 
     # -------- Case A: -t passed. Fresh conversation; first turn = TEXT; then conversation mode. In-memory only. --------
     if args.text is not None:
@@ -53,18 +60,34 @@ def main(argv=None):
         # All conversations going through the STT engine are CONVERSATIONS, not one-off msgs.
         # Persistent source + ring + VAD across the whole speech conversation.
         # `--use-system-mic`: EXACT SAME ROUTE as UART, system mic instead of ESP32 serial.
-        if args.use_system_mic:
-            source = SystemMicSpeechSource()
-        else:
-            source = UARTSpeechSource()
-        with source:
-            speech_conversation_mode(
-                conv,
-                convo_path=convo_path,
-                stream_block=stream_block,
-                get_pcm=source.utterance,
-                transcribe_fn=transcribe,
-            )
+        # Startup failures (missing ESP32, busy port, no mic permission, ffmpeg missing)
+        # must be a clear message, not a raw traceback.
+        try:
+            if args.use_system_mic:
+                source = SystemMicSpeechSource()
+            else:
+                source = UARTSpeechSource()
+        except (SerialError, MicError, OSError) as e:
+            print(f"[ERROR] Could not open audio source: {e}", file=sys.stderr)
+            if args.use_system_mic:
+                print("[ERROR] Check microphone permission and `RYODA_MIC_DEVICE` "
+                      "(needs ffmpeg on PATH).", file=sys.stderr)
+            else:
+                print("[ERROR] Check the ESP32 is connected and `SERIAL_PORT` is free; "
+                      "or try --use-system-mic.", file=sys.stderr)
+            return 1
+        try:
+            with source:
+                speech_conversation_mode(
+                    conv,
+                    convo_path=convo_path,
+                    stream_block=stream_block,
+                    get_pcm=source.utterance,
+                    transcribe_fn=transcribe,
+                )
+        except (SerialError, MicError, OSError) as e:
+            print(f"[ERROR] Audio source failed: {e}", file=sys.stderr)
+            return 1
         print("[RAMDISK] Saved %d turns to %s" % (len(conv), convo_path))
         return
 

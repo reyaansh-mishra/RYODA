@@ -6,7 +6,9 @@ CLI contract preserved: `-t/--text`, `--fresh`, `RYODA_FRESH`, `RYODA_CONVO_FILE
 `SERIAL_PORT`, `BAUDRATE`, `WEBRTCVAD_MODE`, `VAD_*`, `RYODA_RING_SECONDS`, `RYODA_MAX_HISTORY`.
 Added: `--use-system-mic` (EXACT SAME route as UART mode, system mic instead of ESP32 serial;
 env `RYODA_MIC_DEVICE`, `RYODA_MIC_FFMPEG`)."""
+import sys
+
 from ryoda.cli import main
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

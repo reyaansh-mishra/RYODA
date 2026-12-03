@@ -77,8 +77,18 @@ STT_TIMEOUT = env_float("STT_TIMEOUT", 120.0)                 # whisper-cli wall
 # --- LLM: local Ollama, fully offline (no API keys) ---
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5:2b")
-OLLAMA_TIMEOUT = env_float("OLLAMA_TIMEOUT", 120.0)
+# First-byte/read timeout. Prefilling system + the stable reference block can take
+# 60-90s on CPU under load, so 120s is too tight. Env override preserved.
+OLLAMA_TIMEOUT = env_float("OLLAMA_TIMEOUT", 300.0)
+# Startup model load gets its own budget (defaults to OLLAMA_TIMEOUT).
+OLLAMA_WARMUP_TIMEOUT = env_float("OLLAMA_WARMUP_TIMEOUT", OLLAMA_TIMEOUT)
 OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "30m")
+# Load model weights at startup so the first turn doesn't pay the load. We do NOT
+# prefill the reference block: this Ollama CPU runner (qwen3.5 hybrid attention)
+# restores its cache only at internal checkpoints, so a warmup that generates a token
+# cannot be fully reused by the first real prompt. `--no-preload` / RYODA_PRELOAD=0
+# disables the load.
+PRELOAD = env_bool("RYODA_PRELOAD", True)
 OLLAMA_NUM_PREDICT = -1 # env_int("OLLAMA_NUM_PREDICT", 512)      # -1 = unlimited
 # Context window (tokens) ALWAYS sent to Ollama. Ollama's own default is 4096, too
 # small for system + injected extra_info + full retained history; too small silently
@@ -94,14 +104,23 @@ OLLAMA_SYSTEM = os.environ.get("OLLAMA_SYSTEM") or None
 
 # --- Drop-in extra info (NOT system prompt; separate reference data; auto-source `.md`) ---
 EXTRA_INFO_DIR = os.environ.get("RYODA_EXTRA_INFO_DIR") or None     # default: mac/extra_info
-EXTRA_INFO_MODE = os.environ.get("RYODA_EXTRA_INFO_MODE", "auto").strip().lower()  # auto|off|catalog|all
+# `stable` (default) builds ONE fixed reference block for the whole conversation, so the
+# prompt prefix never changes and Ollama can reuse its KV cache instead of re-prefilling
+# ~1-2k tokens every turn. `auto` is the legacy per-query retrieval (faster first token on
+# a cold, unrelated topic, but it changes the prefix each turn -> full re-prefill).
+# Other modes: `catalog` (file names only), `all` (same as stable), `off`.
+EXTRA_INFO_MODE = os.environ.get("RYODA_EXTRA_INFO_MODE", "stable").strip().lower()
 EXTRA_INFO_ROLE = os.environ.get("RYODA_EXTRA_INFO_ROLE", "user")   # NOT `system`; separate message
-EXTRA_INFO_TOP_K = env_int("RYODA_EXTRA_INFO_TOP_K", 4)             # chunks selected per query
+EXTRA_INFO_TOP_K = env_int("RYODA_EXTRA_INFO_TOP_K", 4)             # legacy `auto` mode only
 EXTRA_INFO_CHUNK_CHARS = env_int("RYODA_EXTRA_INFO_CHUNK_CHARS", 1600)
-EXTRA_INFO_MAX_CHARS = env_int("RYODA_EXTRA_INFO_MAX_CHARS", 12000) # total injected reference cap
+EXTRA_INFO_MAX_CHARS = env_int("RYODA_EXTRA_INFO_MAX_CHARS", 12000) # cap on the injected reference block
 
 # --- Conversation ---
 MAX_HISTORY_MESSAGES = env_int("RYODA_MAX_HISTORY", 20)      # -1 = unlimited
+# When MAX_HISTORY_MESSAGES is exceeded, drop this many messages at once (0 = half
+# the cap). Larger jumps = fewer full re-prefills (better cache reuse), but more
+# context dropped per jump. Kept in sync with llm._history_start.
+HISTORY_TRIM_JUMP = env_int("RYODA_HISTORY_TRIM_JUMP", 0)
 SPEECH_QUIT_WORDS = ("quit", "exit", "q")
 
 # --- Streaming TTS: macOS `say`. NOT portable. Speaks AI output as it streams. ---

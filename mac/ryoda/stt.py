@@ -28,6 +28,9 @@ class STTError(RuntimeError):
 
 # whisper.cpp may emit `[hh:mm:ss.mmm --> hh:mm:ss.mmm]` timestamps + `[SPEAKER_TURN]`.
 _TIMESTAMP_RE = re.compile(r"\[\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}\]\s*")
+# Non-speech annotations: `(beep)`, `[BLANK_AUDIO]`, `[MUSIC]`, `[NOISE]`, `*coughing*`.
+# whisper.cpp emits these on silence/noise; they must never become a user turn.
+_ANNOTATION_RE = re.compile(r"\[[^\[\]]*\]|\([^()]*\)|\*[^*]*\*")
 _WS_RE = re.compile(r"\s+")
 
 
@@ -149,4 +152,10 @@ def _read_output(out_base, stdout):
 def _clean_text(text):
     text = text.replace("[SPEAKER_TURN]", " ")
     text = _TIMESTAMP_RE.sub("", text)
-    return _WS_RE.sub(" ", text).strip()
+    text = _ANNOTATION_RE.sub(" ", text)
+    text = _WS_RE.sub(" ", text).strip()
+    # Annotation- or punctuation-only output ("(beep)", "[BLANK_AUDIO]", "...") is
+    # not speech. Return empty so callers skip the turn instead of asking the LLM.
+    if not any(ch.isalnum() for ch in text):
+        return ""
+    return text

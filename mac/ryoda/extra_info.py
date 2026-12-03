@@ -1,10 +1,16 @@
 """Auto-source drop-in Markdown `extra_info` from a directory (default `mac/extra_info/`).
 
-NOT a system prompt. Extra info is DATA the AI can be asked about. On each `ask_ai`
-call, scan `.md` files, cache parsed content by (mtime,size), choose relevant files
-by FILE NAME + CACHED CONTENT, chunk Markdown, inject a SEPARATE non-authoritative
-message after `system` + before conversation history. Drop a `.md` in the dir; no
-wiring. Nothing here is saved into conversation `convo.json` or counted as history.
+NOT a system prompt. Extra info is DATA the AI can be asked about. Scan `.md` files,
+cache parsed content by (mtime,size), chunk Markdown, and inject a SEPARATE
+non-authoritative message after `system` + before conversation history. Drop a `.md`
+in the dir; no wiring. Nothing here is saved into conversation `convo.json` or counted
+as history.
+
+Default mode is `stable`: the injected block is built from ALL chunks in deterministic
+order and does not depend on the latest user text, so it is byte-identical on every
+turn. That keeps Ollama's prompt prefix stable and lets it reuse its KV cache instead
+of re-prefilling ~1-2k tokens every turn. Legacy `auto` mode still re-ranks chunks
+against each new user query (relevance, but it breaks the cache).
 """
 import os
 import re
@@ -349,12 +355,45 @@ def extra_info_messages(query, store=None, k=None, max_chars=None):
     return [{"role": settings.EXTRA_INFO_ROLE, "content": content}]
 
 
-def auto_extra_info_messages(messages, store=None, k=None, max_chars=None):
-    """Auto-source `.md` from `extra_info/` on demand. NOT a system prompt. NOT saved to conv.
+def stable_extra_info_messages(store=None, max_chars=None):
+    """Build ONE fixed reference message from ALL chunks in deterministic order.
 
-    mode: auto (file name + cached content) | catalog (names only) | all (chunks, capped) | off.
+    Unlike `extra_info_messages(query=...)`, this does NOT depend on the latest user
+    text, so the injected block is byte-identical on every turn (until the `.md` files
+    change). That keeps Ollama's prompt prefix stable and lets it reuse its KV cache
+    instead of re-prefilling ~1-2k tokens every turn. Still NOT `system`, NOT `conv`.
     """
-    mode = (settings.EXTRA_INFO_MODE or "auto").strip().lower()
+    store = store or default_store()
+    store.refresh()
+    cap = int(max_chars or settings.EXTRA_INFO_MAX_CHARS)
+    chunks = store.all_chunks()
+    body_parts = ["Available extra_info `.md` files:\n" + store.catalog_text()]
+    if chunks:
+        body_parts.append("Reference chunks (stable block, fixed for the conversation):")
+        total = len(body_parts[0])
+        for ch in chunks:
+            src = f"### SOURCE: {ch.file}"
+            if ch.heading:
+                src += f" › {ch.heading}"
+            block = src + "\n" + ch.text.strip()
+            if total + len(block) + 2 > cap:
+                break
+            body_parts.append(block)
+            total += len(block) + 2
+    else:
+        body_parts.append("(no .md files found)")
+    content = REFERENCE_HEADER + "\n\n" + "\n\n".join(body_parts)
+    return [{"role": settings.EXTRA_INFO_ROLE, "content": content}]
+
+
+def auto_extra_info_messages(messages, store=None, k=None, max_chars=None):
+    """Auto-source `.md` from `extra_info/`. NOT a system prompt. NOT saved to conv.
+
+    mode: stable (default; ONE fixed block, cache-friendly) | auto (legacy per-query
+    retrieval, changes the prefix each turn) | catalog (names only) | all (same as
+    stable) | off.
+    """
+    mode = (settings.EXTRA_INFO_MODE or "stable").strip().lower()
     if mode in ("off", "none", "false", "0"):
         return []
     store = store or default_store()
@@ -362,10 +401,10 @@ def auto_extra_info_messages(messages, store=None, k=None, max_chars=None):
     if mode in ("catalog", "names", "files"):
         content = REFERENCE_HEADER + "\n\nAvailable extra_info `.md` files:\n" + store.catalog_text()
         return [{"role": settings.EXTRA_INFO_ROLE, "content": content}]
+    if mode in ("stable", "fixed", "block", "all"):
+        return stable_extra_info_messages(store=store, max_chars=max_chars)
+    # Legacy: per-query retrieval. Relevant, but the changing prefix defeats Ollama's cache.
     query = last_user_text(messages)
-    if mode == "all":
-        # inject chunks (not whole doc raw), capped; still not `system`
-        return extra_info_messages(query, store=store, k=max(1, len(store.all_chunks())), max_chars=max_chars)
     return extra_info_messages(query, store=store, k=k, max_chars=max_chars)
 
 

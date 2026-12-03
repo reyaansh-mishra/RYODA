@@ -87,6 +87,39 @@ class TestMessages(unittest.TestCase):
             {"role": "user", "content": "u2"}, {"role": "assistant", "content": "a2"}])
 
 
+class TestHistoryWindow(unittest.TestCase):
+    def test_trims_in_large_jumps_not_every_turn(self):
+        from ryoda.llm import _history_start
+        # max_history=10, jump=5: window grows 10 -> 6 -> 10 -> 6 ...
+        self.assertEqual(_history_start(10, 10, jump=5), 0)
+        self.assertEqual(_history_start(11, 10, jump=5), 5)    # first jump, keep 6
+        self.assertEqual(_history_start(15, 10, jump=5), 5)    # stable for several turns
+        self.assertEqual(_history_start(16, 10, jump=5), 10)   # next jump, keep 6
+        self.assertEqual(_history_start(20, 10, jump=5), 10)
+        self.assertEqual(_history_start(21, 10, jump=5), 15)
+
+    def test_retained_window_never_exceeds_cap_or_empties(self):
+        from ryoda.llm import _history_start
+        for total in range(1, 200):
+            for cap in (1, 2, 5, 10, 20):
+                start = _history_start(total, cap, jump=0)
+                self.assertLessEqual(total - start, cap)
+                self.assertGreaterEqual(total - start, 1)
+
+    def test_unlimited_and_zero(self):
+        from ryoda.llm import _history_start
+        self.assertEqual(_history_start(100, -1), 0)
+        self.assertEqual(_history_start(100, 0), 100)
+
+    def test_build_messages_uses_jump_trim(self):
+        from ryoda.llm import build_messages
+        conv = [{"role": "user", "text": str(i)} for i in range(16)]
+        msgs = build_messages(conv, max_history=10)
+        self.assertEqual(len(msgs), 6)                    # start=10, not 6 (one-per-turn slide)
+        self.assertEqual(msgs[0]["content"], "10")
+        self.assertEqual(msgs[-1]["content"], "15")
+
+
 class TestPersistence(unittest.TestCase):
     def test_atomic_roundtrip_and_schema(self):
         conv = [{"role": "user", "text": "hi"}, {"role": "ai", "text": "hello"}]
@@ -201,6 +234,37 @@ class TestExtraInfo(unittest.TestCase):
                 f.write("# New\ndropped in extra data\n")
             msgs3 = auto_extra_info_messages([{"role": "user", "content": "dropped in extra data"}], store=store)
             self.assertIn("NEW.md", msgs3[0]["content"])
+
+    def test_stable_block_is_identical_across_queries(self):
+        from unittest import mock
+        from ryoda import settings as st
+        from ryoda.extra_info import ExtraInfoStore, auto_extra_info_messages
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "YODA_INFO.md"), "w") as f:
+                f.write("# YODA\norgan donation club\n\n## Pledges\n60+ pledges\n")
+            store = ExtraInfoStore(directory=d)
+            with mock.patch.object(st, "EXTRA_INFO_MODE", "stable"):
+                a = auto_extra_info_messages([{"role": "user", "content": "pledges"}], store=store)
+                b = auto_extra_info_messages([{"role": "user", "content": "unrelated topic"}], store=store)
+            self.assertEqual(a, b)                          # identical bytes -> prompt cache stays valid
+            self.assertEqual(len(a), 1)
+            self.assertNotEqual(a[0]["role"], "system")
+            self.assertIn("60+ pledges", a[0]["content"])   # all chunks, not query-filtered
+
+    def test_auto_mode_still_query_selects(self):
+        from unittest import mock
+        from ryoda import settings as st
+        from ryoda.extra_info import ExtraInfoStore, auto_extra_info_messages
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "A.md"), "w") as f:
+                f.write("# A\nalpha beta\n")
+            with open(os.path.join(d, "B.md"), "w") as f:
+                f.write("# B\ngamma delta\n")
+            store = ExtraInfoStore(directory=d)
+            with mock.patch.object(st, "EXTRA_INFO_MODE", "auto"):
+                only_a = auto_extra_info_messages([{"role": "user", "content": "alpha"}], store=store)
+            self.assertIn("alpha", only_a[0]["content"])
+            self.assertNotIn("gamma", only_a[0]["content"])
 
     def test_extra_info_not_system_and_not_history(self):
         from ryoda.llm import build_messages
@@ -597,6 +661,7 @@ class TestSystemMicSource(unittest.TestCase):
                     return b"\x00" * 640
 
             with mock.patch.object(cli, source_name, FakeSource), \
+                 mock.patch.object(cli, "start_llm_warmup", lambda: None), \
                  mock.patch.object(cli, "speech_conversation_mode",
                                    lambda conv, **kw: seen.update(conv=conv, kwargs=kw)), \
                  mock.patch.object(cli, "load_convo", lambda p: []), \
@@ -634,6 +699,7 @@ class TestSystemMicSource(unittest.TestCase):
                 return b"\x00" * 640
 
         with mock.patch.object(cli, "SystemMicSpeechSource", FakeMic), \
+             mock.patch.object(cli, "start_llm_warmup", lambda: None), \
              mock.patch.object(cli, "speech_conversation_mode", lambda conv, **kw: called.setdefault("scm", kw)), \
              mock.patch.object(cli, "get_wav", lambda p: called.setdefault("get_wav", p)), \
              mock.patch.object(cli, "load_convo", lambda p: []), \
@@ -780,6 +846,181 @@ class TestPersistenceAppendPreservesLoaded(unittest.TestCase):
             self.assertEqual(len(again), 4)
             self.assertTrue(os.path.exists(p))
             self.assertFalse(os.path.exists(p + ".tmp"))
+
+
+class TestSTTAnnotations(unittest.TestCase):
+    def test_annotation_only_output_is_not_speech(self):
+        from ryoda.stt import _clean_text
+        for raw in ("(beep)", "[BLANK_AUDIO]", "[MUSIC]", "[NOISE]", "[SILENCE]",
+                    "*coughing*", " ... ", "(", ")"):
+            self.assertEqual(_clean_text(raw), "", raw)
+
+    def test_annotations_stripped_from_real_speech(self):
+        from ryoda.stt import _clean_text
+        self.assertEqual(_clean_text("[MUSIC] hello there"), "hello there")
+        self.assertEqual(_clean_text("hello [NOISE] world"), "hello world")
+        self.assertEqual(_clean_text("(beep) what is organ donation?"), "what is organ donation?")
+        self.assertEqual(_clean_text("[00:00:01.000 --> 00:00:02.000]  hi  there"), "hi there")
+
+    def test_punctuation_only_output_is_not_speech(self):
+        from ryoda.stt import _clean_text
+        self.assertEqual(_clean_text("..."), "")
+        self.assertEqual(_clean_text("?!"), "")
+
+    def test_normal_speech_preserved(self):
+        from ryoda.stt import _clean_text
+        self.assertEqual(_clean_text("  I want to be a donor.  "), "I want to be a donor.")
+
+
+class TestLLMStreamCompletion(unittest.TestCase):
+    def _ask(self, lines):
+        from unittest import mock
+        import ryoda.llm as llm_mod
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def raise_for_status(self):
+                pass
+
+            def iter_lines(self, decode_unicode=True):
+                yield from lines
+
+        with mock.patch.object(llm_mod.requests, "post", lambda *a, **k: FakeResp()):
+            return llm_mod.ask_ai([{"role": "user", "content": "hi"}], extra_info=False)
+
+    def test_truncated_stream_raises_instead_of_returning_partial(self):
+        from ryoda.llm import LLMError
+        lines = [json.dumps({"message": {"content": "half a re"}, "done": False})]
+        with self.assertRaises(LLMError):
+            self._ask(lines)
+
+    def test_completed_stream_returns_text(self):
+        lines = [json.dumps({"message": {"content": "ok"}, "done": False}),
+                 json.dumps({"done": True})]
+        self.assertEqual(self._ask(lines), "ok")
+
+
+class TestStartupPreload(unittest.TestCase):
+    def tearDown(self):
+        import ryoda.llm as llm_mod
+        llm_mod._WARMUP_DONE.set()
+
+    def test_warmup_loads_model_without_prompt_or_generation(self):
+        from unittest import mock
+        import ryoda.llm as llm_mod
+
+        posted = []
+
+        class FakeResp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"done": True, "done_reason": "load"}
+
+        def fake_post(url, json=None, **kw):
+            posted.append(json)
+            return FakeResp()
+
+        with mock.patch.object(llm_mod.requests, "post", fake_post):
+            self.assertTrue(llm_mod.warmup_llm())
+
+        payload = posted[0]
+        self.assertEqual(payload["messages"], [])                 # load-only: no prefill, no dummy turn
+        self.assertFalse(payload["stream"])
+        self.assertNotIn("num_predict", payload["options"])       # no generation
+        self.assertEqual(payload["options"]["num_ctx"],
+                         llm_mod.settings.OLLAMA_NUM_CTX or llm_mod.DEFAULT_NUM_CTX)
+
+    def test_warmup_does_not_prefill_reference_block(self):
+        # Measured Ollama CPU limitation: a warmup that generates a token cannot be
+        # reused by the first real prompt, so prefilling the block only doubles work.
+        import ryoda.llm as llm_mod
+        self.assertFalse(hasattr(llm_mod, "warmup_reference_messages"))
+
+    def test_warmup_event_set_on_success_and_failure(self):
+        from unittest import mock
+        import ryoda.llm as llm_mod
+
+        with mock.patch.object(llm_mod, "warmup_llm", lambda **k: True):
+            thread = llm_mod.start_llm_warmup()
+            thread.join(2)
+        self.assertTrue(llm_mod.wait_for_warmup(0))
+
+        with mock.patch.object(llm_mod, "warmup_llm", side_effect=RuntimeError("boom")):
+            thread = llm_mod.start_llm_warmup()
+            thread.join(2)
+        self.assertTrue(llm_mod.wait_for_warmup(0))                # failure still releases ask_ai
+
+    def test_ask_ai_waits_for_running_model_load(self):
+        from unittest import mock
+        import ryoda.llm as llm_mod
+
+        waited = []
+
+        class FakeEvent:
+            def wait(self, timeout=None):
+                waited.append(timeout)
+                return True
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def raise_for_status(self):
+                pass
+
+            def iter_lines(self, decode_unicode=True):
+                yield json.dumps({"done": True})
+
+        with mock.patch.object(llm_mod, "_WARMUP_DONE", FakeEvent()), \
+             mock.patch.object(llm_mod.requests, "post", lambda *a, **k: FakeResp()):
+            llm_mod.ask_ai([{"role": "user", "content": "hi"}], extra_info=False)
+        self.assertEqual(len(waited), 1)
+        self.assertGreater(waited[0], 0)
+
+
+class TestCLIStartupErrors(unittest.TestCase):
+    def test_missing_esp32_prints_message_and_returns_1(self):
+        from unittest import mock
+        import ryoda.cli as cli
+        from ryoda.uart import SerialError
+
+        called = {}
+
+        def boom(*a, **k):
+            raise SerialError("ESP32 USB Serial JTAG not found; set SERIAL_PORT")
+
+        with mock.patch.object(cli, "UARTSpeechSource", boom), \
+             mock.patch.object(cli, "speech_conversation_mode",
+                               lambda *a, **k: called.setdefault("ran", True)), \
+             mock.patch.object(cli, "start_llm_warmup", lambda: None), \
+             mock.patch.object(cli, "load_convo", lambda p: []), \
+             mock.patch.object(cli, "convo_file_path",
+                               lambda: os.path.join(tempfile.gettempdir(), "c.json")), \
+             mock.patch.object(cli.settings, "USE_UART", True):
+            rc = cli.main([])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("ran", called)
+
+    def test_no_preload_skips_warmup(self):
+        from unittest import mock
+        import ryoda.cli as cli
+        with mock.patch.object(cli, "start_llm_warmup",
+                               side_effect=AssertionError("preload should be skipped")), \
+             mock.patch.object(cli, "get_wav", lambda p: b""), \
+             mock.patch.object(cli, "convo_file_path",
+                               lambda: os.path.join(tempfile.gettempdir(), "c.json")), \
+             mock.patch.object(cli.settings, "USE_UART", False):
+            cli.main(["--no-preload", "--fresh"])                  # reaches the no-audio return, no preload
 
 
 if __name__ == "__main__":
