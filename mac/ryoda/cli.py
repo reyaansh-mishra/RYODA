@@ -13,7 +13,7 @@ from .uart import UARTSpeechSource
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Organ-donation assistant (local Ollama). Speech in -> STT -> local LLM, or text in -> local LLM."
+        description="Organ-donation assistant (local Ollama + offline whisper.cpp STT). Speech in -> STT -> local LLM, or text in -> local LLM."
     )
     parser.add_argument(
         "-t", "--text", metavar="TEXT", default=None,

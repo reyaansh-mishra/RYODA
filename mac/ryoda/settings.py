@@ -1,7 +1,7 @@
 """Central settings for RYODA.
 
 Single source of truth. Values come from the environment with safe defaults.
-NO secrets are committed here: e.g. STT_TOKEN has no default; set it in the env.
+NO secrets are committed here. STT is offline whisper.cpp on this branch (no STT_TOKEN).
 """
 import os
 
@@ -54,27 +54,37 @@ MIC_DEVICE = os.environ.get("RYODA_MIC_DEVICE") or None
 MIC_FFMPEG_BIN = os.environ.get("RYODA_MIC_FFMPEG") or None   # None -> ffmpeg on PATH
 
 # --- VAD (webrtcvad; 20 ms / 640 B frames @16 kHz) ---
-WEBRTCVAD_MODE = env_int("WEBRTCVAD_MODE", 2)                # 0..3
-VAD_START_FRAMES = env_int("VAD_START_FRAMES", 2)
+WEBRTCVAD_MODE = env_int("WEBRTCVAD_MODE", 3)                # 0..3
+VAD_START_FRAMES = env_int("VAD_START_FRAMES", 3)
 VAD_END_SILENCE_MS = env_int("VAD_END_SILENCE_MS", 300)
 VAD_MIN_SPEECH_MS = env_int("VAD_MIN_SPEECH_MS", 100)
 VAD_PRE_ROLL_MS = env_int("VAD_PRE_ROLL_MS", 20)
 PRE_ROLL_BYTES = SAMPLE_RATE * SAMPLE_WIDTH * VAD_PRE_ROLL_MS // 1000
 
-# --- STT: ElevenLabs (cloud; needs network + key). NOT offline. ---
-STT_URL = os.environ.get("STT_URL", "https://api.elevenlabs.io/v1/speech-to-text")
-STT_TOKEN = os.environ.get("STT_TOKEN") or None              # no committed default; fail fast if unset
-STT_MODEL = os.environ.get("STT_MODEL", "scribe_v2")
-STT_LANGUAGE = os.environ.get("STT_LANGUAGE") or None        # optional ISO-639-1
-STT_TIMEOUT = env_float("STT_TIMEOUT", 60.0)
+# --- STT: OFFLINE whisper.cpp (native `whisper-cli`). No network, no API key, no per-minute cost. ---
+# `transcribe()` keeps the RYODA contract; backend = local native binary + local model file.
+STT_BACKEND = os.environ.get("STT_BACKEND", "whisper.cpp")   # offline; kept for symmetry
+WHISPER_CPP_BIN = os.environ.get("WHISPER_CPP_BIN", "whisper-cli")   # native binary on PATH or absolute path
+WHISPER_CPP_MODEL = os.environ.get("WHISPER_CPP_MODEL", "ggml-small.en.bin")  # local ggml model (name in WHISPER_CPP_MODEL_DIR, `models/...`, or abs)
+WHISPER_CPP_MODEL_DIR = os.environ.get("WHISPER_CPP_MODEL_DIR") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+WHISPER_CPP_LANGUAGE = os.environ.get("WHISPER_CPP_LANGUAGE", "en")   # ISO-639-1; 'auto' to auto-detect
+WHISPER_CPP_THREADS = env_int("WHISPER_CPP_THREADS", 4)               # whisper-cli -t; ~ your physical cores
+STT_LANGUAGE = os.environ.get("STT_LANGUAGE") or None         # optional ISO-639-1; overrides WHISPER_CPP_LANGUAGE
+STT_TIMEOUT = env_float("STT_TIMEOUT", 120.0)                 # whisper-cli wall-clock seconds (local can be slower)
+# Removed on this branch: STT_URL / STT_TOKEN / STT_MODEL (ElevenLabs cloud). Nothing is sent off-device.
 
 # --- LLM: local Ollama, fully offline (no API keys) ---
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/chat")
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:1b")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5:2b")
 OLLAMA_TIMEOUT = env_float("OLLAMA_TIMEOUT", 120.0)
 OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "30m")
 OLLAMA_NUM_PREDICT = -1 # env_int("OLLAMA_NUM_PREDICT", 512)      # -1 = unlimited
-OLLAMA_NUM_CTX = env_int("OLLAMA_NUM_CTX", 0)                # 0 = leave Ollama default
+# Context window (tokens) ALWAYS sent to Ollama. Ollama's own default is 4096, too
+# small for system + injected extra_info + full retained history; too small silently
+# truncates the EARLIEST prompt content -> conversational memory loss. Must exceed
+# worst-case payload; model supports 131072. Env override preserved.
+OLLAMA_NUM_CTX = env_int("OLLAMA_NUM_CTX", 8192)
 OLLAMA_TEMPERATURE = env_float("OLLAMA_TEMPERATURE", 0.0)
 OLLAMA_SEED = env_int("OLLAMA_SEED", 42)
 OLLAMA_TOP_P = env_float("OLLAMA_TOP_P", 0.1)

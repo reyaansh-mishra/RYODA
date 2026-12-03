@@ -1,5 +1,5 @@
 # RYODA mac engine
-requests>=2.31
+requests>=2.31            # local Ollama API (localhost); NOT used for STT on this branch
 pyserial>=3.5
 webrtcvad==2.0.10
 setuptools<81            # webrtcvad 2.0.10 imports pkg_resources; native _webrtcvad is fallback
@@ -10,3 +10,7 @@ numpy                    # optional (faster frame_rms); engine works without it
 
 # optional test runner (stdlib unittest works too)
 pytest
+
+# STT on this branch is OFFLINE whisper.cpp: NOT a pip package. You need a native
+# `whisper-cli` binary (WHISPER_CPP_BIN) + a local ggml model (WHISPER_CPP_MODEL).
+# Build/download once: mac/scripts/setup_whisper_cpp.sh  (see mac/WHISPER_CPP.md).

@@ -644,5 +644,143 @@ class TestSystemMicSource(unittest.TestCase):
         self.assertNotIn("get_wav", called)                        # NOT the single-shot audio.wav path
 
 
+class TestContextWindowAndPayload(unittest.TestCase):
+    """num_ctx must always be sent; full ordered history; correct roles; serialization round-trip."""
+
+    def _capture(self, messages, **kw):
+        from unittest import mock
+        import ryoda.llm as llm_mod
+
+        captured = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def raise_for_status(self):
+                pass
+
+            def iter_lines(self, decode_unicode=True):
+                yield json.dumps({"message": {"role": "assistant", "content": "ok"}, "done": False})
+                yield json.dumps({"done": True})
+
+        def fake_post(url, json=None, **kwargs):
+            captured["url"] = url
+            captured["payload"] = json
+            captured["kwargs"] = kwargs
+            return FakeResp()
+
+        with mock.patch.object(llm_mod.requests, "post", fake_post):
+            out = llm_mod.ask_ai(messages, **kw)
+        return out, captured
+
+    def test_ask_ai_payload_full_ordered_history_roles_system_and_num_ctx(self):
+        conv = [{"role": "user", "text": "My name is Reyansh."},
+                {"role": "ai", "text": "Nice to meet you, Reyansh!"},
+                {"role": "user", "text": "The sky is green."},
+                {"role": "ai", "text": "Noted."},
+                {"role": "user", "text": "What's my name?"}]
+        msgs = build_messages(conv, max_history=-1)
+        out, captured = self._capture(msgs, extra_info=False)
+        self.assertEqual(out, "ok")
+        payload = captured["payload"]
+        sent = payload["messages"]
+        # system first; then full chronological history; correct roles; latest last
+        self.assertEqual(sent[0]["role"], "system")
+        self.assertEqual([m["role"] for m in sent[1:]],
+                         ["user", "assistant", "user", "assistant", "user"])
+        self.assertEqual([m["content"] for m in sent[1:]],
+                         ["My name is Reyansh.", "Nice to meet you, Reyansh!",
+                          "The sky is green.", "Noted.", "What's my name?"])
+        self.assertEqual(sent[-1], {"role": "user", "content": "What's my name?"})
+        # conversation is multi-message, not a single prompt; nothing dropped
+        self.assertEqual(len(sent), 1 + len(conv))
+        # num_ctx ALWAYS present and >= 4096 so history is never silently truncated
+        self.assertIn("num_ctx", payload["options"])
+        self.assertGreaterEqual(payload["options"]["num_ctx"], 4096)
+        # streaming + no hidden thinking preserved
+        self.assertTrue(payload["stream"])
+        self.assertFalse(payload["think"])
+
+    def test_num_ctx_sent_even_when_setting_zero(self):
+        from unittest import mock
+        import ryoda.llm as llm_mod
+        with mock.patch.object(llm_mod.settings, "OLLAMA_NUM_CTX", 0):
+            _, captured = self._capture([{"role": "user", "content": "hi"}], extra_info=False)
+        self.assertGreaterEqual(captured["payload"]["options"]["num_ctx"], 4096)
+
+    def test_num_ctx_explicit_override_preserved(self):
+        from unittest import mock
+        import ryoda.llm as llm_mod
+        with mock.patch.object(llm_mod.settings, "OLLAMA_NUM_CTX", 32768):
+            _, captured = self._capture([{"role": "user", "content": "hi"}], extra_info=False)
+        self.assertEqual(captured["payload"]["options"]["num_ctx"], 32768)
+
+    def test_build_messages_serialization_and_history_cap(self):
+        conv = [{"role": "user", "text": "u1"}, {"role": "ai", "text": "a1"},
+                {"role": "user", "text": "u2"}, {"role": "ai", "text": "a2"}]
+        full = [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"},
+                {"role": "user", "content": "u2"}, {"role": "assistant", "content": "a2"}]
+        self.assertEqual(build_messages(conv, max_history=-1), full)      # unlimited
+        self.assertEqual(build_messages(conv, max_history=2), full[2:])   # keep LAST N, chronological
+        self.assertEqual(build_messages(conv, max_history=0), [])         # 0 sends nothing (not everything)
+        self.assertEqual(build_messages(conv, max_history=99), full)      # cap larger than history
+        # conv itself is not mutated by building messages
+        self.assertEqual(len(conv), 4)
+        self.assertEqual(conv[0], {"role": "user", "text": "u1"})
+
+    def test_identity_and_context_retained_across_turns_in_payload(self):
+        # exact required scenario + intervening turns; nothing reset; nothing hardcoded
+        spoken = iter(["My name is Reyansh.", "What color is the sky?", "Hmm, okay.",
+                       "What's my name?", "quit"])
+        seen = {}
+
+        def fake_stream_block(you, messages, **kwargs):
+            seen.setdefault("calls", []).append(messages)
+            return "ok"
+
+        conv = []
+        speech_conversation_mode(
+            conv, convo_path=None, stream_block=fake_stream_block,
+            get_pcm=lambda: b"\x01\x02" * 320, transcribe_fn=lambda pcm: next(spoken), speak=False)
+        recall_payload = seen["calls"][-1]                      # call for "What's my name?"
+        contents = [m["content"] for m in recall_payload]
+        roles = [m["role"] for m in recall_payload]
+        self.assertIn("My name is Reyansh.", contents)          # earlier user fact retained
+        self.assertEqual(roles[contents.index("My name is Reyansh.")], "user")
+        self.assertEqual(roles.count("assistant"), roles.count("user") - 1)  # assistant turns included
+        self.assertIn("ok", contents)                           # assistant responses in context
+        self.assertEqual(recall_payload[-1], {"role": "user", "content": "What's my name?"})
+        # chronological: introduction first, then intervening turns, recall question last
+        self.assertEqual(contents[0], "My name is Reyansh.")
+        self.assertLess(contents.index("My name is Reyansh."), contents.index("What color is the sky?"))
+        self.assertLess(contents.index("What color is the sky?"), contents.index("Hmm, okay."))
+        self.assertLess(contents.index("Hmm, okay."), contents.index("What's my name?"))
+
+
+class TestPersistenceAppendPreservesLoaded(unittest.TestCase):
+    def test_loaded_history_not_overwritten_by_appends_or_restart(self):
+        conv = [{"role": "user", "text": "earlier"}, {"role": "ai", "text": "context"}]
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "convo.json")
+            save_convo(p, conv)
+            loaded = load_convo(p)
+            self.assertEqual(loaded, conv)                                   # restored correctly
+            loaded.append({"role": "user", "text": "new"})                   # append, not reset
+            loaded.append({"role": "ai", "text": "reply"})
+            save_convo(p, loaded)
+            self.assertEqual(load_convo(p), conv + [{"role": "user", "text": "new"},
+                                                    {"role": "ai", "text": "reply"}])
+            # restart: fresh load sees everything; original prefix intact
+            again = load_convo(p)
+            self.assertEqual(again[:2], conv)
+            self.assertEqual(len(again), 4)
+            self.assertTrue(os.path.exists(p))
+            self.assertFalse(os.path.exists(p + ".tmp"))
+
+
 if __name__ == "__main__":
     unittest.main()

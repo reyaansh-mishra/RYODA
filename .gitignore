@@ -1,1 +1,8 @@
 build/
+
+# offline whisper.cpp STT (branch `whisper.cpp`): native checkout + local model weights
+mac/whisper.cpp/
+mac/whisper.cpp-build/
+mac/models/
+*.ggml
+mac/models/*.bin
