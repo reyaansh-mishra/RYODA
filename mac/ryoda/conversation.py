@@ -14,6 +14,7 @@ import sys
 
 from . import settings
 from .llm import ask_ai, build_messages
+from .message_protocol import DONOT_SEND, SEND
 from .persistence import save_convo
 from .tts import MacSayStreamingSpeaker
 from .uart import SerialError
@@ -141,7 +142,8 @@ def conversation_mode(conv, convo_path=None, ask_ai_fn=ask_ai, speak=None, speak
 
 
 def speech_conversation_mode(conv, convo_path=None, stream_block=stream_block,
-                             get_pcm=None, transcribe_fn=None, speak=None, speaker=None):
+                             get_pcm=None, transcribe_fn=None, speak=None, speaker=None,
+                             send_message=None):
     """CONTINUOUS SPEECH CONVERSATION (not a one-off message).
 
     listen -> transcribe -> STREAM+SPEAK reply, appending every utterance to ONE ongoing
@@ -205,17 +207,32 @@ def speech_conversation_mode(conv, convo_path=None, stream_block=stream_block,
                 break
 
             conv.append({"role": "user", "text": text})
+
+            # Send one struct MESSAGE over USB (same port as audio): TYPE=DONOT_SEND
+            # tells the ESP to stop streaming mic frames while we call the AI and
+            # `say` speaks. We are ABOUT to send the STT text to the AI here.
+            if send_message is not None:
+                send_message(DONOT_SEND)
+
             try:
-                reply = stream_block(text, build_messages(conv), speak=speak, speaker=speaker)
-            except KeyboardInterrupt:
-                conv.pop()                   # drop dangling user; keep saved turns
-                print("\n[ERROR] Interrupted.")
-                break
-            except Exception as e:
-                conv.pop()                   # don't save a half-turn; keep listening
-                print(f"[ERROR] LLM/TTS request failed: {e}; listening again...")
-                _save()
-                continue
+                try:
+                    reply = stream_block(text, build_messages(conv), speak=speak, speaker=speaker)
+                except KeyboardInterrupt:
+                    conv.pop()               # drop dangling user; keep saved turns
+                    print("\n[ERROR] Interrupted.")
+                    break
+                except Exception as e:
+                    conv.pop()               # don't save a half-turn; keep listening
+                    print(f"[ERROR] LLM/TTS request failed: {e}; listening again...")
+                    _save()
+                    continue
+            finally:
+                # After `say` completes (stream_block returns once `say` has
+                # finished speaking), send another struct MESSAGE: TYPE=SEND,
+                # resuming ESP mic frames. In `finally` so it ALWAYS fires.
+                if send_message is not None:
+                    send_message(SEND)
+
             conv.append({"role": "ai", "text": reply})
             _save()
     finally:

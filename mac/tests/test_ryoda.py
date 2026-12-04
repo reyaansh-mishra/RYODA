@@ -910,38 +910,79 @@ class TestStartupPreload(unittest.TestCase):
         import ryoda.llm as llm_mod
         llm_mod._WARMUP_DONE.set()
 
-    def test_warmup_loads_model_without_prompt_or_generation(self):
+    def test_warmup_prefills_stable_prefix_with_padding(self):
         from unittest import mock
         import ryoda.llm as llm_mod
 
         posted = []
+        ref = [{"role": "user", "content": "STABLE REFERENCE BLOCK"}]
 
         class FakeResp:
             def raise_for_status(self):
                 pass
 
             def json(self):
-                return {"done": True, "done_reason": "load"}
+                return {"done": True, "prompt_eval_count": 100,
+                        "prompt_eval_cached_count": 0, "prompt_eval_duration": 1}
 
         def fake_post(url, json=None, **kw):
             posted.append(json)
             return FakeResp()
 
-        with mock.patch.object(llm_mod.requests, "post", fake_post):
+        with mock.patch.object(llm_mod, "warmup_reference_messages", lambda: ref), \
+             mock.patch.object(llm_mod.requests, "post", fake_post):
             self.assertTrue(llm_mod.warmup_llm())
 
         payload = posted[0]
-        self.assertEqual(payload["messages"], [])                 # load-only: no prefill, no dummy turn
-        self.assertFalse(payload["stream"])
-        self.assertNotIn("num_predict", payload["options"])       # no generation
+        msgs = payload["messages"]
+        self.assertEqual(msgs[0]["role"], "system")              # system prompt first
+        self.assertEqual(msgs[1], ref[0])                        # stable reference next
+        self.assertEqual(msgs[-1]["role"], "user")               # filler absorbs the tail
+        self.assertTrue(msgs[-1]["content"])                     # non-empty
+        self.assertFalse(payload["stream"])                      # non-streaming
+        self.assertEqual(payload["options"]["num_predict"], 1)   # no real generation
+        self.assertEqual(payload["options"]["num_batch"],
+                         llm_mod.settings.OLLAMA_NUM_BATCH)      # must match ask_ai
         self.assertEqual(payload["options"]["num_ctx"],
                          llm_mod.settings.OLLAMA_NUM_CTX or llm_mod.DEFAULT_NUM_CTX)
 
-    def test_warmup_does_not_prefill_reference_block(self):
-        # Measured Ollama CPU limitation: a warmup that generates a token cannot be
-        # reused by the first real prompt, so prefilling the block only doubles work.
+    def test_auto_mode_warmup_has_no_query_dependent_prefix(self):
+        # Legacy `auto` re-ranks chunks against the query, so its prefix is unpredictable:
+        # it must prewarm ONLY the system prompt, never fake a reference block.
+        from unittest import mock
         import ryoda.llm as llm_mod
-        self.assertFalse(hasattr(llm_mod, "warmup_reference_messages"))
+
+        with mock.patch.object(llm_mod.settings, "EXTRA_INFO_MODE", "auto"):
+            self.assertEqual(llm_mod.warmup_reference_messages(), [])
+
+    def test_ask_ai_sends_matching_num_batch(self):
+        from unittest import mock
+        import ryoda.llm as llm_mod
+
+        captured = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def raise_for_status(self):
+                pass
+
+            def iter_lines(self, decode_unicode=True):
+                yield json.dumps({"done": True})
+
+        def fake_post(url, json=None, **kw):
+            captured["payload"] = json
+            return FakeResp()
+
+        with mock.patch.object(llm_mod.requests, "post", fake_post):
+            llm_mod.ask_ai([{"role": "user", "content": "hi"}], extra_info=False)
+
+        self.assertEqual(captured["payload"]["options"]["num_batch"],
+                         llm_mod.settings.OLLAMA_NUM_BATCH)
 
     def test_warmup_event_set_on_success_and_failure(self):
         from unittest import mock

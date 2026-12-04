@@ -78,39 +78,89 @@ def system_prompt():
     return settings.OLLAMA_SYSTEM or DEFAULT_SYSTEM_PROMPT
 
 
-# Cleared while the startup model load runs; `ask_ai` waits on it before its first
-# POST so it doesn't queue behind the load with its own read timeout already ticking.
+# Cleared while the startup prefill runs; `ask_ai` waits on it before its first POST
+# so it doesn't queue behind the prefill with its own read timeout already ticking.
 _WARMUP_DONE = threading.Event()
 _WARMUP_DONE.set()
 
+# Modes whose injected reference block does NOT depend on the user's text, so the
+# first real prompt starts with exactly the same bytes as the warmup.
+_PREFILL_MODES = ("stable", "fixed", "block", "all", "catalog", "names", "files")
+
+# Harmless word used only to pad the warmup. Never shown to the user or saved.
+_PAD_WORD = "word "
+
+# llama.cpp (this hybrid/recurrent model) keeps only the last couple of context
+# checkpoints, and a checkpoint must sit STRICTLY BEFORE where the real prompt diverges
+# to be reusable. With num_batch=32 the last usable checkpoint is ~one batch before the
+# warmup end, so the filler must be shorter than one batch. Measured: 16 filler tokens
+# reused 178/195 tokens (first turn ~1.2s); 24+ tokens fell past the boundary and the
+# cache was unusable (full re-prefill). Stay safely below the cliff.
+_PAD_FILLER_WORDS = 16
+
+
+def warmup_reference_messages():
+    """Reference messages the first real turn will use, or [] if they depend on the query.
+
+    `stable`/`catalog`/`all` are query-independent, so the first prompt's prefix can be
+    prefilled byte-for-byte. Legacy `auto` re-ranks chunks against the user text, so it
+    only prewarms the system prompt and gets a slower first turn.
+    """
+    mode = (settings.EXTRA_INFO_MODE or "stable").strip().lower()
+    if mode not in _PREFILL_MODES:
+        return []
+    return auto_extra_info_messages([])
+
+
+def _prefill_filler():
+    """Short padding that places Ollama's context checkpoint just before the prefix end.
+
+    Checkpoints are saved near the end of a prompt, and only a checkpoint at a token
+    position before the first real turn's divergence is reusable. A filler of ~half a
+    batch lands the usable checkpoint within a few tokens of the stable-prefix boundary,
+    so the first turn only re-evaluates its user message.
+    """
+    words = max(4, min(_PAD_FILLER_WORDS, max(4, int(settings.OLLAMA_NUM_BATCH) // 2)))
+    return (_PAD_WORD * words).strip()
+
 
 def warmup_llm(*, model=None, timeout=None):
-    """Load model weights before the first real turn; never raises.
+    """Load the model AND prefill the exact prefix the first real turn will use.
 
-    Sends an EMPTY `/api/chat` request (`messages: []`), which Ollama answers with
-    `done_reason: "load"` without prefilling or generating. That moves the expensive
-    weight load off the first turn.
+    Sends one non-streaming `/api/chat` request shaped like `ask_ai`:
+    `[system, stable reference, short filler]`, `num_predict=1`, same `num_ctx`,
+    `keep_alive`, and `num_batch`. llama.cpp restores a context checkpoint that sits just
+    before the real turn's divergence point, so the whole stable prefix is reused and
+    the first real turn only re-evaluates its own user message (~1 s on CPU).
 
-    We deliberately do NOT prefill the stable reference block. This Ollama CPU runner
-    (qwen3.5 hybrid attention) restores its cache only at internal checkpoints; a warmup
-    that generates even one token leaves state the real first prompt cannot fully reuse.
-    Measured: prefilling the block at startup still left the first turn re-processing
-    ~1k tokens, so it only doubled the work. Returns True on success, False otherwise.
+    Query-dependent legacy `auto` mode has no predictable prefix: it prewarms only the
+    system prompt. Never raises; returns True on success, False otherwise.
     """
+    ref_msgs = warmup_reference_messages()
+    filler = _prefill_filler()
     payload = {
         "model": model or settings.OLLAMA_MODEL,
-        "messages": [],
+        "messages": ([{"role": "system", "content": system_prompt()}]
+                     + ref_msgs
+                     + [{"role": "user", "content": filler}]),
         "stream": False,
         "think": False,
         "keep_alive": settings.OLLAMA_KEEP_ALIVE,
         "options": {
-            # Always send num_ctx; never fall back to Ollama's 4096 default (would truncate history).
-            # It also keeps the loaded runner identical to the one `ask_ai` will use.
+            # Keep every runner-affecting option identical to `ask_ai`; a mismatch
+            # reloads the runner and throws the prefilled prefix away.
+            "temperature": settings.OLLAMA_TEMPERATURE,
+            "seed": settings.OLLAMA_SEED,
+            "top_p": settings.OLLAMA_TOP_P,
+            "top_k": settings.OLLAMA_TOP_K,
+            "num_predict": 1,
             "num_ctx": settings.OLLAMA_NUM_CTX or DEFAULT_NUM_CTX,
+            "num_batch": settings.OLLAMA_NUM_BATCH,
         },
     }
 
-    print("[LLM] Preloading model...", flush=True)
+    what = f"reference context ({len(ref_msgs)} msg(s))" if ref_msgs else "system prompt"
+    print(f"[LLM] Prewarming {what}...", flush=True)
     started = time.monotonic()
     try:
         response = requests.post(
@@ -130,7 +180,14 @@ def warmup_llm(*, model=None, timeout=None):
         print(f"[LLM] warmup skipped: {e}", file=sys.stderr, flush=True)
         return False
 
-    print(f"[LLM] Model ready in {time.monotonic() - started:.2f}s", flush=True)
+    elapsed = time.monotonic() - started
+    if isinstance(data, dict):
+        print(f"[LLM] Context ready in {elapsed:.2f}s "
+              f"(tokens={data.get('prompt_eval_count')} "
+              f"cached={data.get('prompt_eval_cached_count')} "
+              f"prefill={data.get('prompt_eval_duration', 0) / 1e9:.2f}s)", flush=True)
+    else:
+        print(f"[LLM] Context ready in {elapsed:.2f}s", flush=True)
     return True
 
 
@@ -157,7 +214,7 @@ def start_llm_warmup(*, model=None, timeout=None):
 
 
 def wait_for_warmup(timeout=None):
-    """Block until the startup model load finishes (or `timeout`); True if it is done."""
+    """Block until the startup prefill finishes (or `timeout`); True if it is done."""
     return _WARMUP_DONE.wait(timeout)
 
 
@@ -177,9 +234,8 @@ def ask_ai(messages, on_token=None, *, system=None, model=None,
     Raises LLMError on connection/HTTP/Ollama `error` events; callers decide whether
     to break a conversation or continue. `think` is disabled.
 
-    If the startup model load is still running, wait for it before POSTing: Ollama
-    would otherwise serialize this request behind the load while our read timeout is
-    already ticking."""
+    If the startup prefill is still running, wait for it before POSTing: Ollama would
+    otherwise serialize this request behind it while our read timeout is already ticking."""
     _WARMUP_DONE.wait(timeout=settings.OLLAMA_WARMUP_TIMEOUT + 10)
     system = system if system is not None else system_prompt()
     msg_list = list(messages)
@@ -212,6 +268,9 @@ def ask_ai(messages, on_token=None, *, system=None, model=None,
             "num_predict": settings.OLLAMA_NUM_PREDICT,
             # Always send num_ctx; never fall back to Ollama's 4096 default (would truncate history).
             "num_ctx": settings.OLLAMA_NUM_CTX or DEFAULT_NUM_CTX,
+            # Must match `warmup_llm`: a different batch size reloads the runner and
+            # discards the prefilled prefix. Small batch = shorter re-evaluated tail.
+            "num_batch": settings.OLLAMA_NUM_BATCH,
         },
     }
 

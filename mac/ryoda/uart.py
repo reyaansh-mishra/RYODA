@@ -26,7 +26,7 @@ import time
 
 import serial
 
-from . import settings
+from . import message_protocol, settings
 from .audio import PCMRingBuffer
 from .vad import SpeechActivityDetector, make_vad
 
@@ -104,6 +104,16 @@ class FrameSpeechSource:
         pass
 
     # --- subclass hooks ---
+    def send_message(self, msg_type, msg_id=0, payload=0):
+        """Send one struct MESSAGE control frame on the SAME link as audio.
+
+        Base no-op: sources without a USB-Serial-JTAG output (e.g. system mic)
+        silently drop control messages. `msg_type` is an `enum TYPE` value
+        (message_protocol.DONOT_SEND / SEND / ...); for DONOT_SEND / SEND only
+        `type` matters. Never raises. Returns True iff the frame was written.
+        """
+        return False
+
     def _drop_buffered_input(self):
         """Discard any source-buffered audio not yet read (pre-VAD flush)."""
 
@@ -210,6 +220,26 @@ class UARTSpeechSource(FrameSpeechSource):
 
     def _drop_buffered_input(self):
         self.ser.reset_input_buffer()
+
+    def send_message(self, msg_type, msg_id=0, payload=0):
+        """Send one 9-byte struct MESSAGE (C `encode` layout) on the SAME serial
+        port used for audio (full-duplex USB-Serial-JTAG; `self.ser`). Host
+        writes are NOT echoed back on this link, so this never disturbs reads.
+
+        `msg_type`: `enum TYPE` (message_protocol.DONOT_SEND / SEND / ...).
+        `msg_id`: uint32 id. `payload`: union value (distance/degrees/status).
+        For DONOT_SEND / SEND only `type` is set; id=0, payload=0. Best-effort:
+        never raises (a failed control write must not break speech). Returns
+        True iff the bytes were written+flushed.
+        """
+        try:
+            frame = message_protocol.encode(message_protocol.message(msg_type, msg_id, payload))
+            self.ser.write(frame)
+            self.ser.flush()
+            return True
+        except Exception as e:                       # serial hiccup: keep conversation alive
+            print(f"[UART] send_message(type={msg_type}) failed: {e}", file=sys.stderr)
+            return False
 
     def _read_frame(self, deadline=None):
         """Return one (seq, payload), resyncing on SYNC. Raises TimeoutError at `deadline`."""

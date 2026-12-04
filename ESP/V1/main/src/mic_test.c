@@ -31,7 +31,10 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/projdefs.h"
 #include "freertos/task.h"
+
+#include <MessageProtocol.h>
 
 #include <mic_task.h>
 
@@ -40,9 +43,9 @@
  * Avoid strapping pins (0,3,45,46), USB (19,20), UART0 (43,44),
  * flash (26-32) and PSRAM (33-37). Safe examples: 4, 5, 6. */
 #define MIC_I2S_PORT    I2S_NUM_0          /* I2S peripheral; S3 has I2S_NUM_0/I2S_NUM_1 */
-#define MIC_PIN_SCK     4                  /* INMP441 SCK -> ESP32 GPIO   [SET ME] */
-#define MIC_PIN_WS      5                  /* INMP441 WS  -> ESP32 GPIO   [SET ME] */
-#define MIC_PIN_SD      6                  /* INMP441 SD  -> ESP32 GPIO   [SET ME] */
+#define MIC_PIN_SCK     5                  /* INMP441 SCK -> ESP32 GPIO */
+#define MIC_PIN_WS      15                 /* INMP441 WS  -> ESP32 GPIO */
+#define MIC_PIN_SD      18                 /* INMP441 SD  -> ESP32 GPIO */
 /* INMP441 L/R -> GND (LEFT slot); not an ESP32 GPIO. */
 #define MIC_SLOT        I2S_STD_SLOT_LEFT  /* L/R=GND -> left slot                     */
 /* =================================================================== */
@@ -62,9 +65,9 @@
 
 /* Optional diagnostics to the CONSOLE (UART0), NOT the USB-JTAG audio
  * stream. 0 = silent; 1 = periodic peak level + short-write counts. */
-#define MIC_LOG_LEVELS 0
+#define MIC_LOG_LEVELS 1
 
-static const char *TAG = "mic_test";
+static const char *TAG = "\nmic_test";
 
 /* Convert one INMP441 32-bit slot sample to clamped 16-bit PCM. */
 static inline int16_t mic_to_s16(int32_t raw) {
@@ -77,11 +80,17 @@ static inline int16_t mic_to_s16(int32_t raw) {
 void mic_task(void *arg) {
         (void)arg;
 
-        static int16_t pcm[FRAME_SAMPLES];
-        static int32_t raw[FRAME_SAMPLES];
-        uint8_t hdr[5];
-        uint8_t seq = 0;
-        uint32_t sent = 0, short_writes = 0;
+        static int16_t  pcm[FRAME_SAMPLES];
+        static int32_t  raw[FRAME_SAMPLES];
+        uint8_t         hdr[5];
+        uint8_t         seq                     = 0;
+        uint32_t        sent                    = 0;
+        uint32_t        short_writes            = 0;
+        /* control-message reassembly buffer (9-byte `encode`d frames) */
+        uint8_t         ctrl_rx[MESSAGE_ENCODED_SIZE];
+        size_t          ctrl_rx_len             = 0;
+
+        bool            donot_send_mic          = false;
 
         /* ---- I2S RX-only channel, ESP32 is master, INMP441 is slave ---- */
         i2s_chan_handle_t rx_handle = NULL;
@@ -136,12 +145,34 @@ void mic_task(void *arg) {
         /* Real-time pacing comes from the mic/ESP32 master clock: blocking
          * read of FRAME_SAMPLES returns every ~20 ms. No synthetic timing. */
         while (1) {
+                /* poll for control msgs, never block the audio path.
+                 * Control msgs are 9-byte `encode`d `struct MESSAGE` frames
+                 * (NOT raw sizeof(struct MESSAGE)=12); accumulate across
+                 * non-blocking reads so a split read can't drop a message. */
+                int r;
+                while (ctrl_rx_len < MESSAGE_ENCODED_SIZE &&
+                       (r = usb_serial_jtag_read_bytes(ctrl_rx + ctrl_rx_len,
+                                                       MESSAGE_ENCODED_SIZE - ctrl_rx_len, 0)) > 0) {
+                        ctrl_rx_len += (size_t)r;
+                }
+                if (ctrl_rx_len == MESSAGE_ENCODED_SIZE) {
+                        enum TYPE type = decode(ctrl_rx).type;
+                        if (type == DONOT_SEND)
+                                donot_send_mic = true;
+                        else if (type == SEND)
+                                donot_send_mic = false;
+                        ctrl_rx_len = 0;
+                }
+
                 size_t got = 0;
                 err = i2s_channel_read(rx_handle, raw, sizeof(raw), &got, portMAX_DELAY);
                 if (err != ESP_OK) {
                         ESP_LOGW(TAG, "i2s_channel_read: %s", esp_err_to_name(err));
                         continue;
                 }
+
+                if (donot_send_mic)
+                        continue;       /* keep draining I2S so DMA doesn't go stale, just don't ship it */
 
                 int n = (int)(got / sizeof(int32_t));
                 if (n > FRAME_SAMPLES) n = FRAME_SAMPLES;

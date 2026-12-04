@@ -31,13 +31,13 @@ def main(argv=None):
     )
     parser.add_argument(
         "--no-preload", action="store_true",
-        help="Skip loading the model at startup; the first turn will pay the model load.",
+        help="Skip the startup model load + reference prewarm; the first turn pays both.",
     )
     args = parser.parse_args(argv)
 
-    # Load the local LLM in the background; overlap with audio setup / user speaking.
-    # `ask_ai` waits for this before its first POST. Non-blocking and failure-tolerant:
-    # app startup is not held up if Ollama is not ready.
+    # Prewarm the model AND the stable prompt prefix in the background; overlap with
+    # audio setup / user speaking. `ask_ai` waits for this before its first POST.
+    # Non-blocking and failure-tolerant: app startup is not held up if Ollama is down.
     if not args.no_preload and settings.PRELOAD:
         start_llm_warmup()
 
@@ -84,6 +84,9 @@ def main(argv=None):
                     stream_block=stream_block,
                     get_pcm=source.utterance,
                     transcribe_fn=transcribe,
+                    # send control structs over USB on the SAME port as audio;
+                    # no-op for sources without a USB-Serial-JTAG output.
+                    send_message=getattr(source, "send_message", None),
                 )
         except (SerialError, MicError, OSError) as e:
             print(f"[ERROR] Audio source failed: {e}", file=sys.stderr)

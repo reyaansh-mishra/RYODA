@@ -80,21 +80,31 @@ OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5:2b")
 # First-byte/read timeout. Prefilling system + the stable reference block can take
 # 60-90s on CPU under load, so 120s is too tight. Env override preserved.
 OLLAMA_TIMEOUT = env_float("OLLAMA_TIMEOUT", 300.0)
-# Startup model load gets its own budget (defaults to OLLAMA_TIMEOUT).
+# Startup model load + stable-prefix prefill gets its own budget. MUST be long enough
+# for warmup to FINISH server-side: a short timeout abandons the request while Ollama
+# keeps working on its single `-np 1` slot, and the first real turn then queues behind
+# it AND re-prefills, inflating time-to-first-token. Defaults to OLLAMA_TIMEOUT.
+# Env override preserved (`OLLAMA_WARMUP_TIMEOUT`).
 OLLAMA_WARMUP_TIMEOUT = env_float("OLLAMA_WARMUP_TIMEOUT", OLLAMA_TIMEOUT)
 OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "30m")
-# Load model weights at startup so the first turn doesn't pay the load. We do NOT
-# prefill the reference block: this Ollama CPU runner (qwen3.5 hybrid attention)
-# restores its cache only at internal checkpoints, so a warmup that generates a token
-# cannot be fully reused by the first real prompt. `--no-preload` / RYODA_PRELOAD=0
-# disables the load.
+# Prewarm the model AND the stable prompt prefix at startup, so the first real turn
+# only has to process its new user message. `--no-preload` / RYODA_PRELOAD=0 skips it.
 PRELOAD = env_bool("RYODA_PRELOAD", True)
-OLLAMA_NUM_PREDICT = -1 # env_int("OLLAMA_NUM_PREDICT", 512)      # -1 = unlimited
+# Cap generated tokens per reply. -1 = unlimited. On CPU, generation ~5-7 tok/s, so a
+# verbose answer dominates wall-clock AND inflates next-turn prefill; cap for speed.
+# `OLLAMA_NUM_PREDICT=200` (or 512) env override. (warmup always sends num_predict=1.)
+OLLAMA_NUM_PREDICT = env_int("OLLAMA_NUM_PREDICT", -1)      # -1 = unlimited
 # Context window (tokens) ALWAYS sent to Ollama. Ollama's own default is 4096, too
 # small for system + injected extra_info + full retained history; too small silently
 # truncates the EARLIEST prompt content -> conversational memory loss. Must exceed
 # worst-case payload; model supports 131072. Env override preserved.
 OLLAMA_NUM_CTX = env_int("OLLAMA_NUM_CTX", 8192)
+# Prompt-processing batch size. Ollama re-evaluates the last `num_batch` prompt tokens
+# even on a cache hit, so a smaller batch makes the first token after the startup
+# prewarm much faster. Must stay identical between `warmup_llm` and `ask_ai`: changing
+# it reloads the runner and drops the cached prefix. Trade-off: full re-prefills (first
+# cold start, history-trim jumps) are slower with a small batch.
+OLLAMA_NUM_BATCH = env_int("OLLAMA_NUM_BATCH", 32)
 OLLAMA_TEMPERATURE = env_float("OLLAMA_TEMPERATURE", 0.0)
 OLLAMA_SEED = env_int("OLLAMA_SEED", 42)
 OLLAMA_TOP_P = env_float("OLLAMA_TOP_P", 0.1)

@@ -3,6 +3,7 @@
  * By Reyaansh Mishra
  */
 
+#include <cstdint>
 extern "C" {
         #include "MessageProtocol.h"
 }
@@ -31,6 +32,12 @@ extern "C" void encode(const struct MESSAGE* msg, uint8_t* buffer)
                 case TYPE_REPLY:
                         payload = (uint32_t)(msg->status);
                         break;
+                
+                case DONOT_SEND:
+                case SEND:
+                        payload = (uint32_t)0;
+                        break;
+                
         }
 
         uint32_t raw = static_cast<uint32_t>(payload);
@@ -65,6 +72,9 @@ extern "C" struct MESSAGE decode (const uint8_t* src) {
                         break;
                 case TYPE_TURN:
                         memcpy(&msg.degrees, &src[5], 4);
+                        break;
+                case DONOT_SEND:
+                case SEND:
                         break;
         };
 

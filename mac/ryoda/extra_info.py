@@ -12,6 +12,7 @@ turn. That keeps Ollama's prompt prefix stable and lets it reuse its KV cache in
 of re-prefilling ~1-2k tokens every turn. Legacy `auto` mode still re-ranks chunks
 against each new user query (relevance, but it breaks the cache).
 """
+import json
 import os
 import re
 import threading
@@ -176,10 +177,14 @@ class _CachedMD:
 class ExtraInfoStore:
     """Directory scanner + cache for drop-in `.md`. Re-scans on demand; reloads changed files."""
 
-    def __init__(self, directory=None, max_chars=None):
+    def __init__(self, directory=None, max_chars=None, cache_dir=None, use_cache=True):
         self.directory = str(directory or _default_dir())
         raw = settings.EXTRA_INFO_CHUNK_CHARS if max_chars is None else max_chars
         self.max_chars = max(1, int(raw))
+        # Disk cache produced by `mac/scripts/split_extra_info.py`. Used when present
+        # and provably in sync; otherwise we fall back to reading + chunking source `.md`.
+        self.cache_dir = str(cache_dir or (Path(self.directory) / CACHE_DIRNAME))
+        self.use_cache = bool(use_cache)
         self._lock = threading.RLock()
         self._files = {}          # abspath -> _CachedMD
         self._scan_mtime = None   # last directory snapshot signature
@@ -194,6 +199,8 @@ class ExtraInfoStore:
                 for p in sorted(root.rglob("*.md")):
                     if not p.is_file():
                         continue
+                    if CACHE_DIRNAME in p.parts or ".cache" in p.parts:
+                        continue                    # never re-ingest our own split cache
                     name = p.name.lower()
                     if name == ".ds_store" or name.endswith(".md.tmp"):
                         continue
@@ -205,6 +212,12 @@ class ExtraInfoStore:
 
             sig = tuple(sorted((k, v[0], v[1]) for k, v in found.items()))
             if sig == self._scan_mtime:
+                return
+
+            # Prefer a prebuilt split cache (see mac/scripts/split_extra_info.py) when it
+            # matches the current source signature; skip re-reading + re-chunking `.md`.
+            if self.use_cache and self._try_load_disk_cache(found, sig):
+                self._scan_mtime = sig
                 return
 
             # reload changed, keep unchanged
@@ -231,6 +244,65 @@ class ExtraInfoStore:
         chunks = chunk_markdown(text, file=rel, title=title, abspath=abspath,
                                 mtime=mtime, size=size, max_chars=self.max_chars)
         return _CachedMD(mtime=mtime, size=size, text=text, title=title, chunks=chunks)
+
+    def _try_load_disk_cache(self, found, sig):
+        """Load prebuilt split chunks from `<cache_dir>/index.json`. Returns True on a
+        clean, in-sync hit. Any problem -> False (caller falls back to live scan).
+
+        `found`: abspath -> (mtime, size); `sig`: tuple(sorted((abspath, mtime, size))).
+        """
+        try:
+            index_path = Path(self.cache_dir) / "index.json"
+            if not index_path.is_file():
+                return False
+            index = json.loads(index_path.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(index, dict) or index.get("version") != CACHE_VERSION:
+                return False
+            if int(index.get("chunk_chars", self.max_chars)) != self.max_chars:
+                return False                         # chunked at a different size; re-scan
+
+            root = Path(self.directory)
+            # Source signature recorded by the script; keyed by path relative to source dir.
+            cached_sig = sorted(
+                (str(rel), float(mt), int(sz))
+                for rel, mt, sz in index.get("source_sig", [])
+            )
+            live_sig = sorted(
+                (self._rel(k), float(v[0]), int(v[1]))
+                for k, v in found.items()
+            )
+            if cached_sig != live_sig:
+                return False                         # stale cache; fall back to live scan
+
+            cached_chunks = index.get("chunks", [])
+            files_meta = {str(f.get("file")): f for f in index.get("files", [])}
+
+            new_files = {}
+            for abspath in sorted(found):
+                rel = self._rel(abspath)
+                meta = files_meta.get(rel, {})
+                new_files[abspath] = _CachedMD(
+                    mtime=float(found[abspath][0]), size=int(found[abspath][1]),
+                    text="", title=str(meta.get("title") or Path(abspath).stem), chunks=[])
+
+            for ch in cached_chunks:
+                rel = str(ch.get("file") or "")
+                abspath = str(root / rel)
+                target = new_files.get(abspath)
+                if target is None:
+                    continue                         # chunk for a source no longer present
+                target.chunks.append(MDChunk(
+                    file=rel, abspath=abspath,
+                    title=str(ch.get("title") or target.title),
+                    heading=str(ch.get("heading") or ""),
+                    text=str(ch.get("text") or ""),
+                    mtime=float(ch.get("mtime", 0.0)), size=int(ch.get("size", 0)),
+                ))
+
+            self._files = new_files
+            return True
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
 
     # ---- access ----
     def files(self):
@@ -306,6 +378,10 @@ class ExtraInfoStore:
                 scored.append((score, ch))
         scored.sort(key=lambda x: (x[0], -x[1].mtime), reverse=True)
         return [ch for _, ch in scored[:k]]
+
+
+CACHE_DIRNAME = ".cache"
+CACHE_VERSION = 1
 
 
 def _first_title(text):

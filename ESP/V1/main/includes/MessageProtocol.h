@@ -1,29 +1,50 @@
 /*
  * main/includes/MessageProtocol.h
  * By Reyaansh Mishra
- *
- * Single entry point for the message protocol.
- * Pulls in the canonical protocol types from src/MsgProto/MessageProtocol.h and
- * declares encode()/decode(). C++-ONLY: the canonical header uses C++ fixed-underlying-type
- * enums (enum TYPE : uint8_t); do not include this from C.
  */
 
 #pragma once
-
 #include <stdint.h>
 
-#include "src/MsgProto/MessageProtocol.h"   /* canonical TYPE/STATUS/MESSAGE/millimeters_t/degrees_t/id_t */
+typedef int32_t         millimeters_t;
+typedef int32_t         degrees_t;
+typedef uint32_t        id_t;
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+enum TYPE : uint8_t {
+        TYPE_REPLY      = 0x1,
+        TYPE_MOVE       = 0x2,
+        TYPE_TURN       = 0x3,
+        DONOT_SEND      = 0x4,
+        SEND            = 0x5,
+        /* requested spelling alias; canonical member is DONOT_SEND */
+        DO_NOT_SEND     = DONOT_SEND
+};
 
-/* Wire format (see MessageProtocol.cpp): fixed 9-byte little-endian frame. */
-#define MESSAGE_WIRE_SIZE 9u
+static_assert(sizeof(enum TYPE) == 1);
+
+enum STATUS : uint8_t {
+        STATUS_SUCCESS         = 0x1,
+        STATUS_ACCEPTED        = 0x2,
+        STATUS_FAIL            = 0x3,
+        STATUS_NOT_ACCEPTED    = 0x4
+};
+static_assert(sizeof(enum STATUS) == 1);
+
+struct MESSAGE {
+        /* HEADER */
+        enum TYPE       type;
+        id_t            id;
+
+        /* BODY/PAYLOAD */
+        union {
+                millimeters_t   distance;
+                degrees_t       degrees;
+                enum STATUS     status;
+        };
+};
+
+/* `encode` emits MESSAGE_ENCODED_SIZE (9) bytes; `decode` reads exactly that. */
+#define MESSAGE_ENCODED_SIZE 9
 
 void encode(const struct MESSAGE* msg, uint8_t* buffer);
 struct MESSAGE decode(const uint8_t* src);
-
-#ifdef __cplusplus
-} /* extern "C" */
-#endif
