@@ -6,3 +6,5 @@ mac/whisper.cpp-build/
 mac/models/
 *.ggml
 mac/models/*.bin
+__pycache__
+.cache

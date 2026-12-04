@@ -7,7 +7,7 @@
         "clangd.arguments": [
           "--background-index",
           "--query-driver=**",
-          "--compile-commands-dir=/Users/reyaansh/Desktop/Projects/RYODA/ESP/V1/build/default"
+          "--compile-commands-dir=/Users/reyaansh/Desktop/Projects/RYODA/ESP/V1/build"
         ],
         "idf.openOcdConfigs": [
                 "board/esp32h2-builtin.cfg"
