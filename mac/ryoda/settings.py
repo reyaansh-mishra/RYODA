@@ -115,7 +115,7 @@ OLLAMA_TIMEOUT = env_float("OLLAMA_TIMEOUT", 300.0)
 # it AND re-prefills, inflating time-to-first-token. Defaults to OLLAMA_TIMEOUT.
 # Env override preserved (`OLLAMA_WARMUP_TIMEOUT`).
 OLLAMA_WARMUP_TIMEOUT = env_float("OLLAMA_WARMUP_TIMEOUT", OLLAMA_TIMEOUT)
-OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "30m")
+OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "24h")
 # Prewarm the model AND the stable prompt prefix at startup, so the first real turn
 # only has to process its new user message. `--no-preload` / RYODA_PRELOAD=0 skips it.
 PRELOAD = env_bool("RYODA_PRELOAD", True)
@@ -156,7 +156,11 @@ EXTRA_INFO_CHUNK_CHARS = env_int("RYODA_EXTRA_INFO_CHUNK_CHARS", 1600)
 EXTRA_INFO_MAX_CHARS = env_int("RYODA_EXTRA_INFO_MAX_CHARS", 12000) # cap on the injected reference block
 
 # --- Conversation ---
-MAX_HISTORY_MESSAGES = env_int("RYODA_MAX_HISTORY", 20)      # -1 = unlimited
+# Keep the whole session's history if it fits: a trim changes the prompt prefix, so
+# Ollama must re-prefill the retained window (measured ~6-8s for 10 messages on the
+# 4-core i5). 100 messages is ~2.5-4k tokens, still well inside num_ctx=8192 with the
+# ~1.4k-token reference block. -1 = unlimited (do not exceed num_ctx).
+MAX_HISTORY_MESSAGES = env_int("RYODA_MAX_HISTORY", 100)
 # When MAX_HISTORY_MESSAGES is exceeded, drop this many messages at once (0 = half
 # the cap). Larger jumps = fewer full re-prefills (better cache reuse), but more
 # context dropped per jump. Kept in sync with llm._history_start.

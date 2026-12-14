@@ -98,6 +98,13 @@ class TestHistoryWindow(unittest.TestCase):
         self.assertEqual(_history_start(20, 10, jump=5), 10)
         self.assertEqual(_history_start(21, 10, jump=5), 15)
 
+    def test_normal_session_never_trims(self):
+        from ryoda import settings
+        from ryoda.llm import _history_start
+        # A resumed convo (40 messages) plus 10 more turns must stay append-only, so the
+        # prefix Olama caches is never invalidated mid-session (that costs ~6-8s here).
+        self.assertEqual(_history_start(40 + 2 * 10, settings.MAX_HISTORY_MESSAGES), 0)
+
     def test_retained_window_never_exceeds_cap_or_empties(self):
         from ryoda.llm import _history_start
         for total in range(1, 200):
