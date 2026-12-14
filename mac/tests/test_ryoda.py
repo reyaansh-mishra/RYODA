@@ -659,7 +659,7 @@ class TestSystemMicSource(unittest.TestCase):
                 return b"\x00" * 640
 
         with mock.patch.object(cli, "SystemMicSpeechSource", FakeSource), \
-             mock.patch.object(cli, "start_llm_warmup", lambda: None), \
+             mock.patch.object(cli, "start_llm_warmup", lambda **k: None), \
              mock.patch.object(cli, "speech_conversation_mode",
                                lambda conv, **kw: seen.update(kw)), \
              mock.patch.object(cli, "load_convo", lambda p: []), \
@@ -693,7 +693,7 @@ class TestSystemMicSource(unittest.TestCase):
                 return b"\x00" * 640
 
         with mock.patch.object(cli, "SystemMicSpeechSource", FakeSource), \
-             mock.patch.object(cli, "start_llm_warmup", lambda: None), \
+             mock.patch.object(cli, "start_llm_warmup", lambda **k: None), \
              mock.patch.object(cli, "speech_conversation_mode",
                                lambda conv, **kw: seen.update(kw)), \
              mock.patch.object(cli, "load_convo", lambda p: []), \
@@ -726,7 +726,7 @@ class TestSystemMicSource(unittest.TestCase):
                     return b"\x00" * 640
 
             with mock.patch.object(cli, source_name, FakeSource), \
-                 mock.patch.object(cli, "start_llm_warmup", lambda: None), \
+                 mock.patch.object(cli, "start_llm_warmup", lambda **k: None), \
                  mock.patch.object(cli, "speech_conversation_mode",
                                    lambda conv, **kw: seen.update(conv=conv, kwargs=kw)), \
                  mock.patch.object(cli, "load_convo", lambda p: []), \
@@ -767,7 +767,7 @@ class TestSystemMicSource(unittest.TestCase):
                 return b"\x00" * 640
 
         with mock.patch.object(cli, "SystemMicSpeechSource", FakeMic), \
-             mock.patch.object(cli, "start_llm_warmup", lambda: None), \
+             mock.patch.object(cli, "start_llm_warmup", lambda **k: None), \
              mock.patch.object(cli, "speech_conversation_mode", lambda conv, **kw: called.setdefault("scm", kw)), \
              mock.patch.object(cli, "get_wav", lambda p: called.setdefault("get_wav", p)), \
              mock.patch.object(cli, "load_convo", lambda p: []), \
@@ -1014,6 +1014,99 @@ class TestStartupPreload(unittest.TestCase):
         self.assertEqual(payload["options"]["num_ctx"],
                          llm_mod.settings.OLLAMA_NUM_CTX or llm_mod.DEFAULT_NUM_CTX)
 
+    def test_warmup_prefills_loaded_history_prefix(self):
+        from unittest import mock
+        import ryoda.llm as llm_mod
+
+        posted = []
+        ref = [{"role": "user", "content": "STABLE REFERENCE BLOCK"}]
+        conv = [
+            {"role": "user", "text": "my cousin needs a kidney"},
+            {"role": "ai", "text": "I can explain living donation."},
+        ]
+
+        class FakeResp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"done": True, "prompt_eval_count": 100,
+                        "prompt_eval_cached_count": 0, "prompt_eval_duration": 1}
+
+        def fake_post(url, json=None, **kw):
+            posted.append(json)
+            return FakeResp()
+
+        with mock.patch.object(llm_mod, "warmup_reference_messages", lambda: ref), \
+             mock.patch.object(llm_mod.requests, "post", fake_post):
+            self.assertTrue(llm_mod.warmup_llm(history=conv))
+
+        msgs = posted[0]["messages"]
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertEqual(msgs[1], ref[0])
+        # The prefilled history must be byte-identical to the history the first real
+        # turn will send (after it appends its own user message).
+        expected = llm_mod.build_messages(
+            conv + [{"role": "user", "text": "Hello"}])[:-1]
+        self.assertEqual(msgs[2:-1], expected)
+        self.assertEqual(msgs[-1]["role"], "user")           # filler
+        self.assertTrue(msgs[-1]["content"])
+
+    def test_warmup_history_matches_first_turn_trim_boundary(self):
+        import ryoda.llm as llm_mod
+
+        conv = [{"role": "user" if i % 2 == 0 else "ai", "text": "turn %d" % i}
+                for i in range(10)]
+        history = llm_mod.warmup_history_messages(conv, max_history=5)
+        first_turn = llm_mod.build_messages(
+            conv + [{"role": "user", "text": "new"}], max_history=5)
+        self.assertEqual(history, first_turn[:-1])
+
+    def test_auto_mode_warmup_ignores_loaded_history(self):
+        from unittest import mock
+        import ryoda.llm as llm_mod
+
+        posted = []
+        conv = [{"role": "user", "text": "old"}, {"role": "ai", "text": "answer"}]
+
+        class FakeResp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"done": True}
+
+        def fake_post(url, json=None, **kw):
+            posted.append(json)
+            return FakeResp()
+
+        with mock.patch.object(llm_mod.settings, "EXTRA_INFO_MODE", "auto"), \
+             mock.patch.object(llm_mod, "warmup_reference_messages", lambda: []), \
+             mock.patch.object(llm_mod.requests, "post", fake_post):
+            llm_mod.warmup_llm(history=conv)
+
+        # `auto` re-ranks reference chunks per query, so history cannot be part of the
+        # stable prefix; only system + filler are warmed.
+        self.assertEqual([m["role"] for m in posted[0]["messages"]],
+                         ["system", "user"])
+
+    def test_start_warmup_snapshots_history(self):
+        from unittest import mock
+        import ryoda.llm as llm_mod
+
+        seen = {}
+
+        def fake_warmup(**kwargs):
+            seen.update(kwargs)
+            return True
+
+        conv = [{"role": "user", "text": "only this"}]
+        with mock.patch.object(llm_mod, "warmup_llm", side_effect=fake_warmup):
+            thread = llm_mod.start_llm_warmup(history=conv)
+            conv.append({"role": "user", "text": "not this"})
+            thread.join(2)
+        self.assertEqual([t["text"] for t in seen["history"]], ["only this"])
+
     def test_auto_mode_warmup_has_no_query_dependent_prefix(self):
         # Legacy `auto` re-ranks chunks against the query, so its prefix is unpredictable:
         # it must prewarm ONLY the system prompt, never fake a reference block.
@@ -1111,7 +1204,7 @@ class TestCLIStartupErrors(unittest.TestCase):
         with mock.patch.object(cli, "UARTSpeechSource", boom), \
              mock.patch.object(cli, "speech_conversation_mode",
                                lambda *a, **k: called.setdefault("ran", True)), \
-             mock.patch.object(cli, "start_llm_warmup", lambda: None), \
+             mock.patch.object(cli, "start_llm_warmup", lambda **k: None), \
              mock.patch.object(cli, "load_convo", lambda p: []), \
              mock.patch.object(cli, "convo_file_path",
                                lambda: os.path.join(tempfile.gettempdir(), "c.json")), \
@@ -1130,6 +1223,40 @@ class TestCLIStartupErrors(unittest.TestCase):
                                lambda: os.path.join(tempfile.gettempdir(), "c.json")), \
              mock.patch.object(cli.settings, "USE_UART", False):
             cli.main(["--no-preload", "--fresh"])                  # reaches the no-audio return, no preload
+
+
+class TestCliWarmupHistory(unittest.TestCase):
+    def test_loaded_history_is_passed_to_warmup(self):
+        from unittest import mock
+        import ryoda.cli as cli
+
+        loaded = [{"role": "user", "text": "old question"},
+                  {"role": "ai", "text": "old answer"}]
+        seen = {}
+
+        class FakeSource:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def utterance(self):
+                return b"\x00" * 640
+
+        with mock.patch.object(cli, "SystemMicSpeechSource", FakeSource), \
+             mock.patch.object(cli, "start_llm_warmup", lambda **k: seen.update(k)), \
+             mock.patch.object(cli, "speech_conversation_mode", lambda *a, **k: None), \
+             mock.patch.object(cli, "load_convo", lambda p: list(loaded)), \
+             mock.patch.object(cli, "convo_file_path",
+                               lambda: os.path.join(tempfile.gettempdir(), "c.json")), \
+             mock.patch.object(cli.settings, "USE_UART", True):
+            cli.main(["--use-system-mic"])
+
+        self.assertEqual(seen["history"], loaded)
 
 
 class TestSpeechSourceFailures(unittest.TestCase):

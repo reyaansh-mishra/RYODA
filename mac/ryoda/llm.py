@@ -84,8 +84,10 @@ _WARMUP_DONE = threading.Event()
 _WARMUP_DONE.set()
 
 # Modes whose injected reference block does NOT depend on the user's text, so the
-# first real prompt starts with exactly the same bytes as the warmup.
-_PREFILL_MODES = ("stable", "fixed", "block", "all", "catalog", "names", "files")
+# first real prompt starts with exactly the same bytes as the warmup. `off` is safe too
+# (there is no reference block); `auto` is NOT, because it re-ranks against the query.
+_PREFILL_MODES = ("stable", "fixed", "block", "all", "catalog", "names", "files",
+                  "off", "none", "false", "0")
 
 # Harmless word used only to pad the warmup. Never shown to the user or saved.
 _PAD_WORD = "word "
@@ -112,6 +114,23 @@ def warmup_reference_messages():
     return auto_extra_info_messages([])
 
 
+def warmup_history_messages(conv, max_history=None):
+    """History messages the FIRST real turn will send, for prefix prefill.
+
+    The first real turn appends its user message BEFORE calling build_messages(), and
+    that extra message can move `_history_start()`'s trim boundary. Probe with a dummy
+    user turn and drop it, so the prefilled history is exactly the prefix ask_ai will
+    see. Without this, a warmup can prefill a history prefix the real prompt no longer
+    starts with, and Ollama has to re-prefill all of it.
+    """
+    if not conv:
+        return []
+    if max_history is None:
+        max_history = MAX_HISTORY_MESSAGES
+    probe = list(conv) + [{"role": "user", "text": "x"}]
+    return build_messages(probe, max_history=max_history)[:-1]
+
+
 def _prefill_filler():
     """Short padding that places Ollama's context checkpoint just before the prefix end.
 
@@ -124,24 +143,34 @@ def _prefill_filler():
     return (_PAD_WORD * words).strip()
 
 
-def warmup_llm(*, model=None, timeout=None):
+def warmup_llm(*, model=None, timeout=None, history=None):
     """Load the model AND prefill the exact prefix the first real turn will use.
 
     Sends one non-streaming `/api/chat` request shaped like `ask_ai`:
-    `[system, stable reference, short filler]`, `num_predict=1`, same `num_ctx`,
-    `keep_alive`, and `num_batch`. llama.cpp restores a context checkpoint that sits just
-    before the real turn's divergence point, so the whole stable prefix is reused and
-    the first real turn only re-evaluates its own user message (~1 s on CPU).
+    `[system, stable reference, loaded history, short filler]`, `num_predict=1`, same
+    `num_ctx`, `keep_alive`, and `num_batch`. llama.cpp restores a context checkpoint
+    that sits just before the real turn's divergence point, so the whole prefix is
+    reused and the first turn only re-evaluates its new user message instead of the
+    entire resumed conversation.
 
-    Query-dependent legacy `auto` mode has no predictable prefix: it prewarms only the
-    system prompt. Never raises; returns True on success, False otherwise.
+    `history`: RYODA turns (the loaded `conv`) that the first turn will include. The
+    caller should pass a snapshot; `start_llm_warmup` copies it before starting the
+    thread. Ignored for query-dependent legacy `auto` mode, which has no predictable
+    prefix (it prewarms only the system prompt).
+
+    Never raises; returns True on success, False otherwise.
     """
+    mode = (settings.EXTRA_INFO_MODE or "stable").strip().lower()
     ref_msgs = warmup_reference_messages()
+    history_msgs = []
+    if history and mode in _PREFILL_MODES:
+        history_msgs = warmup_history_messages(history)
     filler = _prefill_filler()
     payload = {
         "model": model or settings.OLLAMA_MODEL,
         "messages": ([{"role": "system", "content": system_prompt()}]
                      + ref_msgs
+                     + history_msgs
                      + [{"role": "user", "content": filler}]),
         "stream": False,
         "think": False,
@@ -159,7 +188,11 @@ def warmup_llm(*, model=None, timeout=None):
         },
     }
 
-    what = f"reference context ({len(ref_msgs)} msg(s))" if ref_msgs else "system prompt"
+    if history_msgs:
+        what = (f"reference context + {len(history_msgs)} history msg(s) "
+                f"({len(ref_msgs)} reference msg(s))")
+    else:
+        what = f"reference context ({len(ref_msgs)} msg(s))" if ref_msgs else "system prompt"
     print(f"[LLM] Prewarming {what}...", flush=True)
     started = time.monotonic()
     try:
@@ -200,12 +233,18 @@ def _run_warmup(**kwargs):
         _WARMUP_DONE.set()
 
 
-def start_llm_warmup(*, model=None, timeout=None):
-    """Start `warmup_llm` in a daemon thread; return the thread. Never blocks app startup."""
+def start_llm_warmup(*, model=None, timeout=None, history=None):
+    """Start `warmup_llm` in a daemon thread; return the thread. Never blocks app startup.
+
+    `history` is snapshotted first: the main thread appends each new user turn to the
+    live conversation while this thread is still prefilling, and the warmup must see
+    only the history that existed at startup.
+    """
     _WARMUP_DONE.clear()
     thread = threading.Thread(
         target=_run_warmup,
-        kwargs={"model": model, "timeout": timeout},
+        kwargs={"model": model, "timeout": timeout,
+                "history": list(history) if history else None},
         name="llm-warmup",
         daemon=True,
     )
@@ -274,6 +313,8 @@ def ask_ai(messages, on_token=None, *, system=None, model=None,
         },
     }
 
+    started = time.monotonic()
+    ttft = None
     try:
         with requests.post(settings.OLLAMA_URL, json=payload, timeout=settings.OLLAMA_TIMEOUT,
                            stream=True) as response:
@@ -291,17 +332,22 @@ def ask_ai(messages, on_token=None, *, system=None, model=None,
                     raise LLMError(f"Ollama error event: {event['error']}")
                 piece = (event.get("message") or {}).get("content") or ""
                 if piece:
+                    if ttft is None:
+                        ttft = time.monotonic() - started
                     chunks.append(piece)
                     if on_token is not None:
                         on_token(piece)
                 if event.get("done"):
                     saw_done = True
+                    ttft_text = f"{ttft:.2f}s" if ttft is not None else "n/a"
                     print(f"\n[LLM] load={event.get('load_duration',0)/1e9:.2f}s "
-                    f"prompt_tokens={event.get('prompt_eval_count')} "
-                    f"prompt_cached={event.get('prompt_eval_cached_count')} "
-                    f"prompt_eval={event.get('prompt_eval_duration',0)/1e9:.2f}s "
-                    f"gen_tokens={event.get('eval_count')} "
-                    f"gen={event.get('eval_duration',0)/1e9:.2f}s", file=sys.stderr, flush=True)
+                          f"ttft={ttft_text} "
+                          f"prompt_tokens={event.get('prompt_eval_count')} "
+                          f"prompt_cached={event.get('prompt_eval_cached_count')} "
+                          f"prompt_eval={event.get('prompt_eval_duration',0)/1e9:.2f}s "
+                          f"gen_tokens={event.get('eval_count')} "
+                          f"gen={event.get('eval_duration',0)/1e9:.2f}s",
+                          file=sys.stderr, flush=True)
                     break
     except requests.RequestException as e:
         raise LLMError(f"Ollama request failed: {e}") from e

@@ -68,14 +68,13 @@ def main(argv=None):
         # Disclose before the user speaks, not after their first utterance is uploaded.
         announce_apple_stt()
 
-    # Prewarm the model AND the stable prompt prefix in the background; overlap with
-    # audio setup / user speaking. `ask_ai` waits for this before its first POST.
-    # Non-blocking and failure-tolerant: app startup is not held up if Ollama is down.
-    if not args.no_preload and settings.PRELOAD:
-        start_llm_warmup()
-
     # -------- Case A: -t passed. Fresh conversation; first turn = TEXT; then conversation mode. In-memory only. --------
     if args.text is not None:
+        # Prewarm the model AND the stable prompt prefix in the background; overlap with
+        # the first POST. `ask_ai` waits for this before sending. Non-blocking and
+        # failure-tolerant: app startup is not held up if Ollama is down.
+        if not args.no_preload and settings.PRELOAD:
+            start_llm_warmup()
         conv = [{"role": "user", "text": args.text}]
         reply = stream_block(args.text, build_messages(conv))
         conv.append({"role": "ai", "text": reply})
@@ -88,6 +87,13 @@ def main(argv=None):
     conv = [] if fresh else load_convo(convo_path)
     if conv:
         print("[RAMDISK] Loaded %d turns from %s" % (len(conv), convo_path))
+
+    # Prewarm AFTER loading history so the startup prefill includes the exact saved
+    # prefix the first turn will send. Previously only system+reference were warmed, so
+    # the first turn after a resume re-prefilled all loaded turns (~4.5s for 8 turns).
+    # Runs before opening the audio source, overlapping mic/UART setup.
+    if not args.no_preload and settings.PRELOAD:
+        start_llm_warmup(history=conv)
 
     if settings.USE_UART or args.use_system_mic:
         # All conversations going through the STT engine are CONVERSATIONS, not one-off msgs.
