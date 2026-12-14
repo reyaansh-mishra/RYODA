@@ -130,5 +130,78 @@ class TestResolveLanguage(unittest.TestCase):
         self.assertEqual(stt._resolve_language("auto"), "auto")
 
 
+class TestAudioContext(unittest.TestCase):
+    """`-ac` is sized to the audio: too small a window makes whisper loop, not truncate."""
+
+    @staticmethod
+    def _pcm(seconds):
+        return b"\x00\x00" * int(16000 * seconds)
+
+    def test_short_audio_uses_floor(self):
+        self.assertEqual(stt.audio_ctx_for(self._pcm(0.5)), stt._MIN_AUDIO_CTX)
+
+    def test_long_audio_clamped_to_native_window(self):
+        self.assertEqual(stt.audio_ctx_for(self._pcm(40)), stt._MAX_AUDIO_CTX)
+
+    def test_never_smaller_than_the_audio_needs(self):
+        for secs in (6, 10, 12, 18, 24, 29):
+            self.assertGreaterEqual(stt.audio_ctx_for(self._pcm(secs)), secs * 50,
+                                    f"{secs}s audio would loop with a smaller window")
+
+    def test_ten_seconds_exceeds_the_old_fixed_512(self):
+        # the old hardcoded 512 == 10.24 s had ~0.24 s of headroom at RING_SECONDS=10
+        self.assertGreater(stt.audio_ctx_for(self._pcm(10)), 512)
+
+
+class TestRepetitionLoop(unittest.TestCase):
+    LOOP = ("can you explain how a kidney can be explained " * 5).strip()
+
+    def test_detects_decoder_loop(self):
+        self.assertTrue(stt.has_repetition_loop(self.LOOP))
+
+    def test_normal_speech_is_not_a_loop(self):
+        text = ("My cousin has been on the transplant waiting list for eight months. "
+                "What documents do I need to register as a donor in India?")
+        self.assertFalse(stt.has_repetition_loop(text))
+
+    def test_short_repeats_are_not_a_loop(self):
+        self.assertFalse(stt.has_repetition_loop("Yes. Yes. Yes."))
+
+
+class TestLoopRecovery(unittest.TestCase):
+    def _run(self, texts):
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            return _completed(args, write_text=texts[len(calls) - 1])
+
+        with tempfile.TemporaryDirectory() as d:
+            model = Path(d) / "ggml-small.en.bin"
+            model.write_bytes(b"fake-model")
+            with mock.patch.object(stt.shutil, "which", return_value="/fake/whisper-cli"), \
+                 mock.patch.object(stt.subprocess, "run", side_effect=fake_run):
+                text = stt.transcribe(b"\x00\x00" * 16000 * 12, model=str(model))
+        return text, calls
+
+    @staticmethod
+    def _ac(args):
+        return args[args.index("-ac") + 1]
+
+    def test_retries_once_with_full_window_and_recovers(self):
+        text, calls = self._run([" " + "of whether " * 6,
+                                 " hello world "])
+        self.assertEqual(text, "hello world")
+        self.assertEqual(len(calls), 2)
+        self.assertLess(int(self._ac(calls[0])), stt._MAX_AUDIO_CTX)
+        self.assertEqual(self._ac(calls[1]), str(stt._MAX_AUDIO_CTX))
+
+    def test_persistent_loop_discards_the_turn(self):
+        loop = " " + "of whether " * 6
+        text, calls = self._run([loop, loop])
+        self.assertEqual(text, "")
+        self.assertEqual(len(calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

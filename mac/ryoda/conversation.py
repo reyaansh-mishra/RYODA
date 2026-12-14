@@ -11,15 +11,31 @@ robot is talking to itself. One speaker (and therefore at most two warm `say`
 processes) lives for the whole conversation.
 """
 import sys
+import threading
 
 from . import settings
 from .llm import ask_ai, build_messages
 from .message_protocol import DONOT_SEND, SEND
+from .mic import MicError
 from .persistence import save_convo
 from .tts import MacSayStreamingSpeaker
 from .uart import SerialError
 
 SPEECH_QUIT_WORDS = settings.SPEECH_QUIT_WORDS
+
+# Set by the SIGINT handler (cli.main) so teardown paths can tell an intentional
+# Ctrl-C from a device failure: Ctrl-C kills ffmpeg too, which otherwise surfaces
+# as "mic capture stream ended" and a 3x stall/retry loop on the way out.
+_SHUTDOWN = threading.Event()
+
+
+def request_shutdown():
+    """Mark an intentional interrupt (called from the SIGINT handler)."""
+    _SHUTDOWN.set()
+
+
+def shutdown_requested():
+    return _SHUTDOWN.is_set()
 
 
 def _print_token(piece):
@@ -143,11 +159,16 @@ def conversation_mode(conv, convo_path=None, ask_ai_fn=ask_ai, speak=None, speak
 
 def speech_conversation_mode(conv, convo_path=None, stream_block=stream_block,
                              get_pcm=None, transcribe_fn=None, speak=None, speaker=None,
-                             send_message=None):
+                             send_message=None, label="UART"):
     """CONTINUOUS SPEECH CONVERSATION (not a one-off message).
 
     listen -> transcribe -> STREAM+SPEAK reply, appending every utterance to ONE ongoing
     conv, persisted after every turn. Stop with a spoken quit word (quit/exit/q) or Ctrl-C.
+
+    `label` is the log prefix for the audio source ("UART" for the ESP32, "MIC" for
+    `--use-system-mic`). A dead system mic is terminal (retrying cannot fix mic
+    permissions, a busy device, or an unplugged headset), so MicError stops at once
+    instead of running the serial stall/retry loop.
 
     `get_pcm()` returns one utterance; `transcribe_fn(pcm)` -> text; `stream_block` injectable.
     AI output is spoken via macOS `say` as it streams (unless `speak=False`)."""
@@ -178,11 +199,16 @@ def speech_conversation_mode(conv, convo_path=None, stream_block=stream_block,
             except KeyboardInterrupt:
                 print()
                 break
+            except MicError as e:
+                if not _SHUTDOWN.is_set():
+                    print(f"[MIC] {e}; stopping.", file=sys.stderr)
+                break
             except (TimeoutError, SerialError) as e:
                 stalls += 1
-                print(f"[UART] {e}; listening again ({stalls}/{max_stalls})...")
+                print(f"[{label}] {e}; listening again ({stalls}/{max_stalls})...")
                 if stalls >= max_stalls:
-                    print("[UART] ESP32 link looks dead; stopping. Check USB/port and reconnect.")
+                    print(f"[{label}] audio source looks dead; stopping. "
+                          f"Check the device/cable and reconnect.")
                     break
                 continue
             stalls = 0

@@ -1,7 +1,8 @@
 """Central settings for RYODA.
 
 Single source of truth. Values come from the environment with safe defaults.
-NO secrets are committed here. STT is offline whisper.cpp on this branch (no STT_TOKEN).
+NO secrets are committed here. STT defaults to offline whisper.cpp (no STT_TOKEN); the
+optional Apple Speech Recognition backend (`STT_BACKEND=apple`) is cloud-based.
 """
 import os
 
@@ -61,22 +62,50 @@ VAD_MIN_SPEECH_MS = env_int("VAD_MIN_SPEECH_MS", 100)
 VAD_PRE_ROLL_MS = env_int("VAD_PRE_ROLL_MS", 20)
 PRE_ROLL_BYTES = SAMPLE_RATE * SAMPLE_WIDTH * VAD_PRE_ROLL_MS // 1000
 
+# --- STT backend selection ---
+# "whisper.cpp" (default): OFFLINE local native binary, no network, no API key.
+# "apple": Apple Speech Recognition (macOS only). CLOUD by default -- see APPLE_STT_*.
+# `--use-apple-speech-recog` overrides this for one run; it swaps ONLY the recognizer.
+STT_BACKEND = os.environ.get("STT_BACKEND", "whisper.cpp").strip().lower()
+_MAC_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# --- STT: Apple Speech Recognition (`--use-apple-speech-recog`) ---
+# Implemented as a small Swift helper launched through LaunchServices (TCC only prompts
+# for a bundled app). Build once with `mac/scripts/build_apple_stt.sh`.
+#
+# !! PRIVACY: with the default below, every utterance is uploaded to Apple's servers.
+#    That is the opposite of whisper.cpp. Set APPLE_STT_ON_DEVICE=1 to stay local when
+#    the locale has an on-device model, or leave STT_BACKEND=whisper.cpp for offline.
+APPLE_STT_APP = os.environ.get("APPLE_STT_APP") or os.path.join(
+    _MAC_ROOT, "bin", "AppleSTT.app")
+APPLE_STT_LOCALE = os.environ.get("APPLE_STT_LOCALE", "en-IN")   # full locale, e.g. en-IN / en-US
+APPLE_STT_ON_DEVICE = env_bool("APPLE_STT_ON_DEVICE", False)     # False = CLOUD (Apple servers)
+APPLE_STT_FALLBACK = env_bool("APPLE_STT_FALLBACK", True)        # fall back to whisper.cpp on failure
+APPLE_STT_TIMEOUT = env_float("APPLE_STT_TIMEOUT", 30.0)         # per-request recognition budget
+APPLE_STT_AUTH_TIMEOUT = env_float("APPLE_STT_AUTH_TIMEOUT", 90.0)  # first-run TCC prompt wait
+
 # --- STT: OFFLINE whisper.cpp (native `whisper-cli`). No network, no API key, no per-minute cost. ---
 # `transcribe()` keeps the RYODA contract; backend = local native binary + local model file.
-STT_BACKEND = os.environ.get("STT_BACKEND", "whisper.cpp")   # offline; kept for symmetry
 WHISPER_CPP_BIN = os.environ.get("WHISPER_CPP_BIN", "whisper-cli")   # native binary on PATH or absolute path
 WHISPER_CPP_MODEL = os.environ.get("WHISPER_CPP_MODEL", "ggml-small.en.bin")  # local ggml model (name in WHISPER_CPP_MODEL_DIR, `models/...`, or abs)
 WHISPER_CPP_MODEL_DIR = os.environ.get("WHISPER_CPP_MODEL_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
 WHISPER_CPP_LANGUAGE = os.environ.get("WHISPER_CPP_LANGUAGE", "en")   # ISO-639-1; 'auto' to auto-detect
 WHISPER_CPP_THREADS = env_int("WHISPER_CPP_THREADS", 4)               # whisper-cli -t; ~ your physical cores
+# Optional initial prompt (`--prompt`): biases decoding toward your vocabulary and
+# proper nouns (e.g. "Reyaansh", "YODA", "NOTTO", "cadaver"). Keep it SHORT; it is
+# prepended to every decode and can bias silence/noise into those words, so it is
+# off by default. Max ~half the text context.
+WHISPER_CPP_PROMPT = os.environ.get("WHISPER_CPP_PROMPT") or ""
 STT_LANGUAGE = os.environ.get("STT_LANGUAGE") or None         # optional ISO-639-1; overrides WHISPER_CPP_LANGUAGE
 STT_TIMEOUT = env_float("STT_TIMEOUT", 120.0)                 # whisper-cli wall-clock seconds (local can be slower)
 # Removed on this branch: STT_URL / STT_TOKEN / STT_MODEL (ElevenLabs cloud). Nothing is sent off-device.
 
 # --- LLM: local Ollama, fully offline (no API keys) ---
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/chat")
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5:2b")
+# Measured winner on this CPU-only box: Q4_K_M beats Q8_0 (2.4x faster prefill,
+# ~25% faster decode) and 2B is the only size that leaves room for the 8k context.
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5:2b-q4_K_M")
 # First-byte/read timeout. Prefilling system + the stable reference block can take
 # 60-90s on CPU under load, so 120s is too tight. Env override preserved.
 OLLAMA_TIMEOUT = env_float("OLLAMA_TIMEOUT", 300.0)
@@ -90,10 +119,11 @@ OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "30m")
 # Prewarm the model AND the stable prompt prefix at startup, so the first real turn
 # only has to process its new user message. `--no-preload` / RYODA_PRELOAD=0 skips it.
 PRELOAD = env_bool("RYODA_PRELOAD", True)
-# Cap generated tokens per reply. -1 = unlimited. On CPU, generation ~5-7 tok/s, so a
-# verbose answer dominates wall-clock AND inflates next-turn prefill; cap for speed.
-# `OLLAMA_NUM_PREDICT=200` (or 512) env override. (warmup always sends num_predict=1.)
-OLLAMA_NUM_PREDICT = env_int("OLLAMA_NUM_PREDICT", -1)      # -1 = unlimited
+# Cap generated tokens per reply. -1 = unlimited. On CPU generation is ~12.5 tok/s
+# (measured, 2B Q4_K_M on a 4-core i5-10310U), so a verbose answer dominates
+# wall-clock AND inflates next-turn prefill; 200 keeps ~16 s as the worst case and
+# still fits a multi-part answer. (warmup always sends num_predict=1.)
+OLLAMA_NUM_PREDICT = env_int("OLLAMA_NUM_PREDICT", 200)    # -1 = unlimited
 # Context window (tokens) ALWAYS sent to Ollama. Ollama's own default is 4096, too
 # small for system + injected extra_info + full retained history; too small silently
 # truncates the EARLIEST prompt content -> conversational memory loss. Must exceed
@@ -136,6 +166,11 @@ SPEECH_QUIT_WORDS = ("quit", "exit", "q")
 # --- Streaming TTS: macOS `say`. NOT portable. Speaks AI output as it streams. ---
 SPEAK = env_bool("RYODA_SPEAK", True)                        # AI reply -> spoken; still printed
 SAY_BIN = os.environ.get("RYODA_SAY_BIN", "/usr/bin/say")
+# NOTE: `say` exits 0 when the voice is MISSING and silently speaks in the system
+# default voice, so tts.py warns at startup if the configured voice is not installed
+# (`say -v '?'`). "Nicky (Enhanced)" is an intentional choice, but it must be downloaded
+# on each machine (System Settings > Accessibility > Spoken Content > System Voice);
+# fall back with RYODA_SAY_VOICE="Rishi" (en_IN, ships with macOS) if it is missing.
 SAY_VOICE = os.environ.get("RYODA_SAY_VOICE") or "Nicky (Enhanced)"   # default say -v "Nicky (Enhanced)"
 SAY_RATE = env_int("RYODA_SAY_RATE", 0) or None              # words/min; 0/None = system default
 # Extra raw args appended after built-ins, before `-f -`. e.g. RYODA_SAY_ARGS='-v "Rishi" -r 200'

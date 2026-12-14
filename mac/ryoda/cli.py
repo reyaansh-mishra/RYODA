@@ -1,20 +1,37 @@
 """CLI: thin orchestration. No business logic, serial protocol, prompts, or persistence here."""
 import argparse
+import signal
 import sys
 
 from . import settings
 from .audio import get_wav
-from .conversation import conversation_mode, speech_conversation_mode, stream_block
+from .conversation import (conversation_mode, request_shutdown, speech_conversation_mode,
+                           stream_block)
 from .llm import ask_ai, build_messages, start_llm_warmup
 from .mic import MicError, SystemMicSpeechSource
 from .persistence import convo_file_path, load_convo, save_convo
 from .stt import transcribe
+from .stt_apple import announce_backend as announce_apple_stt
+from .stt_apple import transcribe as apple_transcribe
 from .uart import SerialError, UARTSpeechSource
 
 
+def _on_sigint(signum, frame):
+    """Ctrl-C: flag an intentional shutdown, then behave like the default handler."""
+    request_shutdown()
+    raise KeyboardInterrupt
+
+
 def main(argv=None):
+    try:
+        signal.signal(signal.SIGINT, _on_sigint)
+    except (ValueError, OSError):
+        pass                                    # non-main thread / unsupported platform
+
     parser = argparse.ArgumentParser(
-        description="Organ-donation assistant (local Ollama + offline whisper.cpp STT). Speech in -> STT -> local LLM, or text in -> local LLM."
+        description="Organ-donation assistant (local Ollama; offline whisper.cpp STT by default, "
+                    "or optional Apple Speech Recognition). Speech in -> STT -> local LLM, "
+                    "or text in -> local LLM."
     )
     parser.add_argument(
         "-t", "--text", metavar="TEXT", default=None,
@@ -30,10 +47,26 @@ def main(argv=None):
              "streaming conversation), but capture audio from the system microphone instead of ESP32 UART.",
     )
     parser.add_argument(
+        "--use-apple-speech-recog", action="store_true",
+        help="Use Apple Speech Recognition instead of whisper.cpp. Swaps ONLY the recognizer "
+             "(mic/UART, VAD, LLM and TTS are unchanged). macOS only, and CLOUD by default: "
+             "audio is uploaded to Apple's servers. Build the helper once with "
+             "mac/scripts/build_apple_stt.sh. Falls back to offline whisper.cpp on failure "
+             "unless APPLE_STT_FALLBACK=0. Env equivalent: STT_BACKEND=apple.",
+    )
+    parser.add_argument(
         "--no-preload", action="store_true",
         help="Skip the startup model load + reference prewarm; the first turn pays both.",
     )
     args = parser.parse_args(argv)
+
+    # Recognizer selection. `--use-apple-speech-recog` is sugar for STT_BACKEND=apple and
+    # changes nothing else about the audio pipeline.
+    use_apple_stt = args.use_apple_speech_recog or settings.STT_BACKEND == "apple"
+    transcribe_fn = apple_transcribe if use_apple_stt else transcribe
+    if use_apple_stt:
+        # Disclose before the user speaks, not after their first utterance is uploaded.
+        announce_apple_stt()
 
     # Prewarm the model AND the stable prompt prefix in the background; overlap with
     # audio setup / user speaking. `ask_ai` waits for this before its first POST.
@@ -83,10 +116,11 @@ def main(argv=None):
                     convo_path=convo_path,
                     stream_block=stream_block,
                     get_pcm=source.utterance,
-                    transcribe_fn=transcribe,
+                    transcribe_fn=transcribe_fn,
                     # send control structs over USB on the SAME port as audio;
                     # no-op for sources without a USB-Serial-JTAG output.
                     send_message=getattr(source, "send_message", None),
+                    label="MIC" if args.use_system_mic else "UART",
                 )
         except (SerialError, MicError, OSError) as e:
             print(f"[ERROR] Audio source failed: {e}", file=sys.stderr)
@@ -100,7 +134,7 @@ def main(argv=None):
         print("[ERROR] No audio received")
         return
 
-    text = transcribe(pcm)
+    text = transcribe_fn(pcm)
     if not text.strip():
         print("[STT] No speech recognized")
         return

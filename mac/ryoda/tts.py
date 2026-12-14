@@ -36,6 +36,37 @@ class TTSError(RuntimeError):
     pass
 
 
+# `say -v '?'` is ~30 lines of "Name  locale   # Example text"; cache it once.
+_VOICES_CACHE = None
+_WARNED_VOICES = set()
+
+
+def _available_voices(say_bin):
+    """Installed voice names, or None when they cannot be determined.
+
+    Needed because `say -v "Missing Voice"` exits 0 and speaks in the system default
+    voice: a typo'd or not-yet-downloaded RYODA_SAY_VOICE fails completely silently.
+    """
+    global _VOICES_CACHE
+    if _VOICES_CACHE is not None:
+        return _VOICES_CACHE
+    try:
+        out = subprocess.run([say_bin, "-v", "?"], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=5)
+    except Exception:
+        _VOICES_CACHE = ()
+        return _VOICES_CACHE
+    names = set()
+    for line in (out.stdout or "").splitlines():
+        head = line.split("#", 1)[0].rstrip()
+        if not head.strip():
+            continue
+        names.add(head.strip())
+        names.add(head.rsplit("  ", 1)[0].strip())   # strip the trailing locale column
+    _VOICES_CACHE = names
+    return names
+
+
 _WORD_RE = re.compile(r"\S+")
 
 # Sentence boundary: [.!?…]+ + optional closing quote + trailing space, OR newline(s).
@@ -123,6 +154,14 @@ class MacSayStreamingSpeaker:
         self._resolved = resolved
         if self._resolved is None:
             raise TTSError(f"macOS `say` not found at {self.binary!r}; this TTS is macOS-only (not portable)")
+
+        voices = _available_voices(self._resolved)
+        if self.voice and voices and self.voice not in voices and self.voice not in _WARNED_VOICES:
+            _WARNED_VOICES.add(self.voice)
+            print(f"[TTS] Voice {self.voice!r} is not installed: macOS `say` will fall back to "
+                  f"the system default voice. Install it (System Settings > Accessibility > "
+                  f"Spoken Content > System Voice > Manage Voices) or set RYODA_SAY_VOICE.",
+                  file=sys.stderr)
 
         self._buf = ""                      # unparsed raw token text
         self._q = queue.Queue()             # small speakable chunks (lines)

@@ -640,6 +640,71 @@ class TestSystemMicSource(unittest.TestCase):
             self.assertEqual(mic_mod._input_format_and_device("Built-in Microphone"),
                              ("avfoundation", ":Built-in Microphone"))
 
+    def test_cli_apple_speech_flag_swaps_only_the_recognizer(self):
+        from unittest import mock
+        import ryoda.cli as cli
+        seen = {}
+
+        class FakeSource:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def utterance(self):
+                return b"\x00" * 640
+
+        with mock.patch.object(cli, "SystemMicSpeechSource", FakeSource), \
+             mock.patch.object(cli, "start_llm_warmup", lambda: None), \
+             mock.patch.object(cli, "speech_conversation_mode",
+                               lambda conv, **kw: seen.update(kw)), \
+             mock.patch.object(cli, "load_convo", lambda p: []), \
+             mock.patch.object(cli, "convo_file_path",
+                               lambda: os.path.join(tempfile.gettempdir(), "c.json")), \
+             mock.patch.object(cli, "announce_apple_stt",
+                               lambda: seen.update(announced=True)), \
+             mock.patch.object(cli.settings, "USE_UART", True):
+            cli.main(["--fresh", "--use-system-mic", "--use-apple-speech-recog"])
+
+        self.assertIs(seen["transcribe_fn"], cli.apple_transcribe)
+        self.assertTrue(seen["announced"])
+        self.assertEqual(seen["label"], "MIC")        # audio source is untouched
+
+    def test_cli_default_recognizer_is_whisper(self):
+        from unittest import mock
+        import ryoda.cli as cli
+        seen = {}
+
+        class FakeSource:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def utterance(self):
+                return b"\x00" * 640
+
+        with mock.patch.object(cli, "SystemMicSpeechSource", FakeSource), \
+             mock.patch.object(cli, "start_llm_warmup", lambda: None), \
+             mock.patch.object(cli, "speech_conversation_mode",
+                               lambda conv, **kw: seen.update(kw)), \
+             mock.patch.object(cli, "load_convo", lambda p: []), \
+             mock.patch.object(cli, "convo_file_path",
+                               lambda: os.path.join(tempfile.gettempdir(), "c.json")), \
+             mock.patch.object(cli.settings, "USE_UART", True), \
+             mock.patch.object(cli.settings, "STT_BACKEND", "whisper.cpp"):
+            cli.main(["--fresh", "--use-system-mic"])
+
+        self.assertIs(seen["transcribe_fn"], cli.transcribe)
+
     def test_cli_use_system_mic_exact_same_route_as_uart(self):
         from unittest import mock
         import ryoda.cli as cli
@@ -672,9 +737,12 @@ class TestSystemMicSource(unittest.TestCase):
 
         uart = run(["--fresh"], "UARTSpeechSource")
         mic = run(["--fresh", "--use-system-mic"], "SystemMicSpeechSource")
-        u = {k: v for k, v in uart["kwargs"].items() if k != "get_pcm"}
-        m = {k: v for k, v in mic["kwargs"].items() if k != "get_pcm"}
+        u = {k: v for k, v in uart["kwargs"].items() if k not in ("get_pcm", "label")}
+        m = {k: v for k, v in mic["kwargs"].items() if k not in ("get_pcm", "label")}
         self.assertEqual(u, m)                                     # identical convo_path + stream_block + transcribe_fn
+        # only the log prefix differs (a dead mic is terminal, a dead serial link retries)
+        self.assertEqual(uart["kwargs"]["label"], "UART")
+        self.assertEqual(mic["kwargs"]["label"], "MIC")
         self.assertEqual(uart["kwargs"]["get_pcm"].__name__, "utterance")
         self.assertEqual(mic["kwargs"]["get_pcm"].__name__, "utterance")
         self.assertIs(uart["kwargs"]["stream_block"], mic["kwargs"]["stream_block"])
@@ -1062,6 +1130,62 @@ class TestCLIStartupErrors(unittest.TestCase):
                                lambda: os.path.join(tempfile.gettempdir(), "c.json")), \
              mock.patch.object(cli.settings, "USE_UART", False):
             cli.main(["--no-preload", "--fresh"])                  # reaches the no-audio return, no preload
+
+
+class TestSpeechSourceFailures(unittest.TestCase):
+    """A dead system mic is terminal; a stalled serial link retries, then stops."""
+
+    @staticmethod
+    def _run(get_pcm, **kwargs):
+        conv = []
+        with tempfile.TemporaryDirectory() as d:
+            speech_conversation_mode(conv, convo_path=os.path.join(d, "c.json"),
+                                     stream_block=lambda y, m, **k: "ok",
+                                     get_pcm=get_pcm, transcribe_fn=lambda p: "x",
+                                     speak=False, **kwargs)
+        return conv
+
+    def test_mic_error_stops_without_the_serial_retry_loop(self):
+        from ryoda.mic import MicError
+        calls = []
+
+        def boom():
+            calls.append(1)
+            raise MicError("ffmpeg exited")
+
+        conv = self._run(boom, label="MIC")
+        self.assertEqual(len(calls), 1)          # retrying cannot fix a dead mic
+        self.assertEqual(conv, [])
+
+    def test_intentional_shutdown_reports_no_device_error(self):
+        import io
+        from unittest import mock
+        from ryoda import conversation as conv_mod
+        from ryoda.mic import MicError
+
+        conv_mod.request_shutdown()
+        try:
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                self._run(lambda: (_ for _ in ()).throw(MicError("ffmpeg exited")),
+                          label="MIC")
+            self.assertNotIn("ffmpeg exited", err.getvalue())
+        finally:
+            conv_mod._SHUTDOWN.clear()
+
+    def test_serial_stall_retries_then_stops(self):
+        from unittest import mock
+        from ryoda import settings as st
+        from ryoda.uart import SerialError
+        calls = []
+
+        def stall():
+            calls.append(1)
+            raise SerialError("no frames")
+
+        with mock.patch.object(st, "SERIAL_MAX_STALLS", 2):
+            conv = self._run(stall)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(conv, [])
 
 
 if __name__ == "__main__":

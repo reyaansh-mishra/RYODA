@@ -1,7 +1,11 @@
-# Offline STT on branch `whisper.cpp`
+# STT on branch `whisper.cpp`
 
-RYODA on this branch uses **whisper.cpp** for speech-to-text instead of ElevenLabs.
+RYODA uses **whisper.cpp** for speech-to-text by default (replacing ElevenLabs).
 **No network, no `STT_TOKEN`, no per-minute cost.** Audio (16 kHz mono s16le) never leaves the machine.
+
+There is also an optional **Apple Speech Recognition** backend (`--use-apple-speech-recog`).
+It is **off by default** and is **cloud-based**: audio is uploaded to Apple. See
+[Apple Speech Recognition](#apple-speech-recognition-optional-cloud) below.
 
 ## What you need (one-time setup)
 
@@ -58,12 +62,59 @@ reads `<tmpbase>.txt`, strips any timestamps, returns plain text. `STTError` on 
 binary/model, non-zero exit, timeout, or bad output. The `transcribe()` seam and your tests
 (`transcribe_fn` injection) are unchanged. `STT_LANGUAGE`, `STT_TIMEOUT`, `STT_BACKEND` preserved.
 
+## Apple Speech Recognition (optional, CLOUD)
+
+`--use-apple-speech-recog` swaps **only the recognizer**. The mic/UART source, VAD, ring
+buffer, Ollama, and `say` are unchanged.
+
+> **Privacy:** by default this backend uses Apple's **cloud** service. Every utterance is
+> uploaded to Apple. It needs a network connection, and RYODA prints a one-time banner when
+> the backend is selected. Use the default whisper.cpp backend (or `APPLE_STT_ON_DEVICE=1`)
+> if audio must stay local.
+
+### One-time build
+
+```sh
+mac/scripts/build_apple_stt.sh       # -> mac/bin/AppleSTT.app (macOS + Xcode CLT only)
+```
+
+The helper is a small Swift binary wrapped in an app bundle. The bundle matters: macOS TCC
+only shows the Speech Recognition permission prompt for a bundled app launched through
+LaunchServices, not for a bare CLI binary. The first run asks for permission; approve it.
+Ad-hoc code signing means **rebuilding re-prompts**, by design.
+
+### Run
+
+```sh
+python3 main.py --use-system-mic --use-apple-speech-recog
+# or: STT_BACKEND=apple python3 main.py --use-system-mic
+```
+
+If the helper is missing, permission is denied, or the network drops, RYODA falls back to
+offline whisper.cpp (set `APPLE_STT_FALLBACK=0` to make failures fatal instead).
+
+| Env | Default | Meaning |
+|---|---|---|
+| `APPLE_STT_APP` | `mac/bin/AppleSTT.app` | helper bundle built by `build_apple_stt.sh` |
+| `APPLE_STT_LOCALE` | `en-IN` | Apple locale; use a full locale (`en-US`, `en-GB`, ...) |
+| `APPLE_STT_ON_DEVICE` | `0` | `1` = require local recognition (no cloud, if supported) |
+| `APPLE_STT_FALLBACK` | `1` | fall back to whisper.cpp on any failure |
+| `APPLE_STT_TIMEOUT` | `30` | per-request recognition budget (seconds) |
+| `APPLE_STT_AUTH_TIMEOUT` | `90` | first-run TCC prompt wait (seconds) |
+
+Implemented in `ryoda/stt_apple.py` + `mac/native/apple-stt/main.swift`. Audio longer than
+45 s is split into multiple requests (live mic input is capped at `RYODA_RING_SECONDS`, 10 s).
+
 ## Truly offline?
 
 - Model weights are local; whisper.cpp does **no** runtime download. `WHISPER_CPP_MODEL` must point
   at an existing file (model is fetched **once**, at setup).
-- This branch's STT makes **no network calls**. The rest of RYODA stays local too: Ollama on
-  `localhost`, macOS `say`, local VAD, local ffmpeg. Verify by running with networking disabled.
+- The **default** STT backend makes **no network calls**. The rest of RYODA stays local too:
+  Ollama on `localhost`, macOS `say`, local VAD, local ffmpeg. Verify by running with
+  networking disabled.
+- The optional Apple backend is the exception: unless `APPLE_STT_ON_DEVICE=1`, it uploads
+  audio to Apple. It is disabled unless you pass `--use-apple-speech-recog` (or set
+  `STT_BACKEND=apple`).
 - **OS-level:** on a hackintosh, macOS itself may still phone home; that's outside this app.
   App-level offline ≠ OS-level guarantee, and offline STT ≠ medical/legal compliance.
 

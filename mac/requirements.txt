@@ -11,6 +11,10 @@ numpy                    # optional (faster frame_rms); engine works without it
 # optional test runner (stdlib unittest works too)
 pytest
 
-# STT on this branch is OFFLINE whisper.cpp: NOT a pip package. You need a native
-# `whisper-cli` binary (WHISPER_CPP_BIN) + a local ggml model (WHISPER_CPP_MODEL).
+# STT on this branch is OFFLINE whisper.cpp by default: NOT a pip package. You need a
+# native `whisper-cli` binary (WHISPER_CPP_BIN) + a local ggml model (WHISPER_CPP_MODEL).
 # Build/download once: mac/scripts/setup_whisper_cpp.sh  (see mac/WHISPER_CPP.md).
+#
+# Optional Apple Speech Recognition backend (`--use-apple-speech-recog`): also NOT a pip
+# package. It is CLOUD by default (audio goes to Apple). Build the helper once with
+# mac/scripts/build_apple_stt.sh (macOS + Xcode CLT). See mac/WHISPER_CPP.md.
