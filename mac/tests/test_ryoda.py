@@ -1260,10 +1260,50 @@ class TestCliWarmupHistory(unittest.TestCase):
              mock.patch.object(cli, "load_convo", lambda p: list(loaded)), \
              mock.patch.object(cli, "convo_file_path",
                                lambda: os.path.join(tempfile.gettempdir(), "c.json")), \
-             mock.patch.object(cli.settings, "USE_UART", True):
+             mock.patch.object(cli.settings, "USE_UART", True), \
+             mock.patch.object(cli.settings, "PERSIST_CONVO", True):
             cli.main(["--use-system-mic"])
 
         self.assertEqual(seen["history"], loaded)
+
+
+class TestNoPersistentHistory(unittest.TestCase):
+    def test_default_does_not_load_or_save_history(self):
+        from unittest import mock
+        import ryoda.cli as cli
+
+        seen = {}
+
+        class FakeSource:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def utterance(self):
+                return b"\x00" * 640
+
+        with mock.patch.object(cli, "SystemMicSpeechSource", FakeSource), \
+             mock.patch.object(cli, "start_llm_warmup", lambda **k: seen.update(k)), \
+             mock.patch.object(cli, "speech_conversation_mode",
+                               lambda conv, **kw: seen.update(conv=conv, kwargs=kw)), \
+             mock.patch.object(cli, "load_convo",
+                               side_effect=AssertionError("must not load history")), \
+             mock.patch.object(cli, "save_convo",
+                               side_effect=AssertionError("must not save history")), \
+             mock.patch.object(cli, "convo_file_path",
+                               side_effect=AssertionError("must not touch the ramdisk")), \
+             mock.patch.object(cli.settings, "USE_UART", True), \
+             mock.patch.object(cli.settings, "PERSIST_CONVO", False):
+            cli.main(["--use-system-mic"])
+
+        self.assertEqual(seen["conv"], [])                       # fresh in-memory convo
+        self.assertEqual(seen["history"], [])                    # warmup has no history
+        self.assertIsNone(seen["kwargs"]["convo_path"])          # nothing persisted
 
 
 class TestPrewarmOnly(unittest.TestCase):
@@ -1285,6 +1325,7 @@ class TestPrewarmOnly(unittest.TestCase):
         with mock.patch.object(cli, "warmup_llm", fake_warmup), \
              mock.patch.object(cli, "load_convo", lambda p: list(loaded)), \
              mock.patch.object(cli, "convo_file_path", lambda: "/tmp/c.json"), \
+             mock.patch.object(cli.settings, "PERSIST_CONVO", True), \
              mock.patch.object(cli, "SystemMicSpeechSource", boom), \
              mock.patch.object(cli, "get_wav", boom):
             rc = cli.main(["--prewarm"])
@@ -1301,7 +1342,8 @@ class TestPrewarmOnly(unittest.TestCase):
                                lambda **k: seen.update(k) or True), \
              mock.patch.object(cli, "load_convo",
                                side_effect=AssertionError("--fresh must not load")), \
-             mock.patch.object(cli, "convo_file_path", lambda: "/tmp/c.json"):
+             mock.patch.object(cli, "convo_file_path", lambda: "/tmp/c.json"), \
+             mock.patch.object(cli.settings, "PERSIST_CONVO", True):
             self.assertEqual(cli.main(["--prewarm", "--fresh"]), 0)
         self.assertEqual(seen["history"], [])
 
@@ -1311,7 +1353,8 @@ class TestPrewarmOnly(unittest.TestCase):
 
         with mock.patch.object(cli, "warmup_llm", lambda **k: False), \
              mock.patch.object(cli, "load_convo", lambda p: []), \
-             mock.patch.object(cli, "convo_file_path", lambda: "/tmp/c.json"):
+             mock.patch.object(cli, "convo_file_path", lambda: "/tmp/c.json"), \
+             mock.patch.object(cli.settings, "PERSIST_CONVO", True):
             self.assertEqual(cli.main(["--prewarm"]), 1)
 
 

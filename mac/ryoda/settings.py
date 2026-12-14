@@ -189,3 +189,8 @@ RAMDISK_SECTORS = env_int("RAMDISK_SECTORS", 8192)           # 512-byte sectors;
 CONVO_FILE = os.environ.get("RYODA_CONVO_FILE") or None      # explicit path overrides ramdisk
 CONVO_NAME = os.environ.get("RYODA_CONVO_NAME", "convo.json")
 RYODA_FRESH = env_bool("RYODA_FRESH", False)
+# Load/save the conversation across runs. OFF by default: a long saved convo is what
+# makes a cold start expensive (30 turns ≈ 900 extra prefill tokens, ~30s at ~30 tok/s),
+# and a fresh prefix also matches Ollama's cache exactly on every launch. Within a run,
+# history still grows normally. Set RYODA_PERSIST_CONVO=1 to resume saved turns.
+PERSIST_CONVO = env_bool("RYODA_PERSIST_CONVO", False)

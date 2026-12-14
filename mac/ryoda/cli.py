@@ -60,17 +60,19 @@ def main(argv=None):
     )
     parser.add_argument(
         "--prewarm", action="store_true",
-        help="Load the model and prefill the exact startup prefix (saved history included), "
-             "then exit. Run at login or before a demo: the model stays resident via "
-             "OLLAMA_KEEP_ALIVE, so the next launch is a cache hit instead of a cold "
-             "prefill (~1 min for 30 saved turns).",
+        help="Load the model and prefill the exact startup prefix (saved history included "
+             "when RYODA_PERSIST_CONVO=1), then exit. Run at login or before a demo: the "
+             "model stays resident via OLLAMA_KEEP_ALIVE, so the next launch is a cache "
+             "hit instead of a cold prefill.",
     )
     args = parser.parse_args(argv)
 
     # -------- Case P: --prewarm. Pay the cold-start prefill without a mic, then exit. --------
     if args.prewarm:
-        convo_path = convo_file_path()
-        conv = [] if (args.fresh or settings.RYODA_FRESH) else load_convo(convo_path)
+        persist = settings.PERSIST_CONVO
+        convo_path = convo_file_path() if persist else None
+        conv = ([] if (args.fresh or settings.RYODA_FRESH or not persist)
+                else load_convo(convo_path))
         if conv:
             print("[RAMDISK] Loaded %d turns from %s" % (len(conv), convo_path))
         ok = warmup_llm(history=conv)
@@ -98,12 +100,16 @@ def main(argv=None):
         conversation_mode(conv)
         return
 
-    # -------- Case B: -t NOT passed. Speech; persist convo; load it to continue where left off. --------
-    convo_path = convo_file_path()
-    fresh = args.fresh or settings.RYODA_FRESH
+    # -------- Case B: -t NOT passed. Speech; history is in-memory unless persistence is on. --------
+    persist = settings.PERSIST_CONVO
+    convo_path = convo_file_path() if persist else None
+    fresh = args.fresh or settings.RYODA_FRESH or not persist
     conv = [] if fresh else load_convo(convo_path)
     if conv:
         print("[RAMDISK] Loaded %d turns from %s" % (len(conv), convo_path))
+    elif not persist:
+        print("[SPEECH] Persistent history is OFF: starting with an empty conversation "
+              "(set RYODA_PERSIST_CONVO=1 to resume saved turns).")
 
     # Prewarm AFTER loading history so the startup prefill includes the exact saved
     # prefix the first turn will send. Previously only system+reference were warmed, so
@@ -148,7 +154,8 @@ def main(argv=None):
         except (SerialError, MicError, OSError) as e:
             print(f"[ERROR] Audio source failed: {e}", file=sys.stderr)
             return 1
-        print("[RAMDISK] Saved %d turns to %s" % (len(conv), convo_path))
+        if convo_path:
+            print("[RAMDISK] Saved %d turns to %s" % (len(conv), convo_path))
         return
 
     # USE_UART=False: single local audio.wav -> one speech turn, then CONTINUE the conversation (not one-off).
@@ -165,8 +172,9 @@ def main(argv=None):
     conv.append({"role": "user", "text": text})
     reply = stream_block(text, build_messages(conv))
     conv.append({"role": "ai", "text": reply})
-    save_convo(convo_path, conv)
-    print("[RAMDISK] Saved %d turns to %s" % (len(conv), convo_path))
+    if convo_path:
+        save_convo(convo_path, conv)
+        print("[RAMDISK] Saved %d turns to %s" % (len(conv), convo_path))
     conversation_mode(conv, convo_path=convo_path)
 
 
