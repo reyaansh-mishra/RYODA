@@ -215,10 +215,19 @@ def warmup_llm(*, model=None, timeout=None, history=None):
 
     elapsed = time.monotonic() - started
     if isinstance(data, dict):
+        prefill = data.get("prompt_eval_duration", 0) / 1e9
+        cached = data.get("prompt_eval_cached_count") or 0
         print(f"[LLM] Context ready in {elapsed:.2f}s "
               f"(tokens={data.get('prompt_eval_count')} "
-              f"cached={data.get('prompt_eval_cached_count')} "
-              f"prefill={data.get('prompt_eval_duration', 0) / 1e9:.2f}s)", flush=True)
+              f"cached={cached} "
+              f"prefill={prefill:.2f}s)", flush=True)
+        if prefill > 5.0 and not cached:
+            # The model was not resident (or another client reconfigured/reloaded the
+            # runner), so the first real turn would have paid this too.
+            print("[LLM] COLD START: model was not resident; the whole prefix was "
+                  "prefilled. Keep Ollama running and avoid other clients (`ollama run`, "
+                  "benchmarks) between runs; run `python3 main.py --prewarm` before a "
+                  "demo so the first turn is a cache hit.", flush=True)
     else:
         print(f"[LLM] Context ready in {elapsed:.2f}s", flush=True)
     return True
