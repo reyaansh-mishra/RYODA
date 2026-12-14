@@ -150,10 +150,10 @@ class FrameSpeechSource:
         stall_timeout = max(0.1, float(settings.SERIAL_STALL_TIMEOUT))
         while True:
             deadline = time.monotonic() + stall_timeout
-            try:
-                seq, payload = self._read_frame(deadline)
-            except TimeoutError as e:
-                raise SerialError(self._stall_message(stall_timeout)) from e
+            #try:
+            seq, payload = self._read_frame(deadline)
+            #except TimeoutError as e:
+            #    raise SerialError(self._stall_message(stall_timeout)) from e
             self.last_frame_at = time.monotonic()
 
             if self.last_seq is not None:

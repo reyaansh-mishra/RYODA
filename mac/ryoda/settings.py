@@ -105,10 +105,10 @@ OLLAMA_NUM_CTX = env_int("OLLAMA_NUM_CTX", 8192)
 # it reloads the runner and drops the cached prefix. Trade-off: full re-prefills (first
 # cold start, history-trim jumps) are slower with a small batch.
 OLLAMA_NUM_BATCH = env_int("OLLAMA_NUM_BATCH", 32)
-OLLAMA_TEMPERATURE = env_float("OLLAMA_TEMPERATURE", 0.0)
+OLLAMA_TEMPERATURE = env_float("OLLAMA_TEMPERATURE", 0.2)
 OLLAMA_SEED = env_int("OLLAMA_SEED", 42)
 OLLAMA_TOP_P = env_float("OLLAMA_TOP_P", 0.1)
-OLLAMA_TOP_K = env_int("OLLAMA_TOP_K", 1)
+OLLAMA_TOP_K = env_int("OLLAMA_TOP_K", 5)
 # env override; None -> use prompts.ORGAN_DONATION_SYSTEM_PROMPT
 OLLAMA_SYSTEM = os.environ.get("OLLAMA_SYSTEM") or None
 
