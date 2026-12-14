@@ -1,5 +1,12 @@
 build/
 
+# editor/OS/file-system noise (never commit these)
+.DS_Store
+*.raw
+
+# built native helpers (Apple Speech Recognition bundle); source lives in mac/native
+mac/bin/
+
 # offline whisper.cpp STT (branch `whisper.cpp`): native checkout + local model weights
 mac/whisper.cpp/
 mac/whisper.cpp-build/
