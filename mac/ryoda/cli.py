@@ -7,7 +7,7 @@ from . import settings
 from .audio import get_wav
 from .conversation import (conversation_mode, request_shutdown, speech_conversation_mode,
                            stream_block)
-from .llm import ask_ai, build_messages, start_llm_warmup
+from .llm import ask_ai, build_messages, start_llm_warmup, warmup_llm
 from .mic import MicError, SystemMicSpeechSource
 from .persistence import convo_file_path, load_convo, save_convo
 from .stt import transcribe
@@ -58,7 +58,24 @@ def main(argv=None):
         "--no-preload", action="store_true",
         help="Skip the startup model load + reference prewarm; the first turn pays both.",
     )
+    parser.add_argument(
+        "--prewarm", action="store_true",
+        help="Load the model and prefill the exact startup prefix (saved history included), "
+             "then exit. Run at login or before a demo: the model stays resident via "
+             "OLLAMA_KEEP_ALIVE, so the next launch is a cache hit instead of a cold "
+             "prefill (~1 min for 30 saved turns).",
+    )
     args = parser.parse_args(argv)
+
+    # -------- Case P: --prewarm. Pay the cold-start prefill without a mic, then exit. --------
+    if args.prewarm:
+        convo_path = convo_file_path()
+        conv = [] if (args.fresh or settings.RYODA_FRESH) else load_convo(convo_path)
+        if conv:
+            print("[RAMDISK] Loaded %d turns from %s" % (len(conv), convo_path))
+        ok = warmup_llm(history=conv)
+        print("[LLM] Prewarm %s" % ("complete" if ok else "failed"))
+        return 0 if ok else 1
 
     # Recognizer selection. `--use-apple-speech-recog` is sugar for STT_BACKEND=apple and
     # changes nothing else about the audio pipeline.

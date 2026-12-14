@@ -1266,6 +1266,55 @@ class TestCliWarmupHistory(unittest.TestCase):
         self.assertEqual(seen["history"], loaded)
 
 
+class TestPrewarmOnly(unittest.TestCase):
+    def test_prewarm_uses_loaded_history_and_skips_audio(self):
+        import ryoda.cli as cli
+        from unittest import mock
+
+        loaded = [{"role": "user", "text": "old question"},
+                  {"role": "ai", "text": "old answer"}]
+        seen = {}
+
+        def fake_warmup(**kwargs):
+            seen.update(kwargs)
+            return True
+
+        def boom(*a, **k):
+            raise AssertionError("prewarm must not open audio")
+
+        with mock.patch.object(cli, "warmup_llm", fake_warmup), \
+             mock.patch.object(cli, "load_convo", lambda p: list(loaded)), \
+             mock.patch.object(cli, "convo_file_path", lambda: "/tmp/c.json"), \
+             mock.patch.object(cli, "SystemMicSpeechSource", boom), \
+             mock.patch.object(cli, "get_wav", boom):
+            rc = cli.main(["--prewarm"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["history"], loaded)
+
+    def test_prewarm_fresh_skips_history(self):
+        import ryoda.cli as cli
+        from unittest import mock
+
+        seen = {}
+        with mock.patch.object(cli, "warmup_llm",
+                               lambda **k: seen.update(k) or True), \
+             mock.patch.object(cli, "load_convo",
+                               side_effect=AssertionError("--fresh must not load")), \
+             mock.patch.object(cli, "convo_file_path", lambda: "/tmp/c.json"):
+            self.assertEqual(cli.main(["--prewarm", "--fresh"]), 0)
+        self.assertEqual(seen["history"], [])
+
+    def test_prewarm_failure_exits_nonzero(self):
+        import ryoda.cli as cli
+        from unittest import mock
+
+        with mock.patch.object(cli, "warmup_llm", lambda **k: False), \
+             mock.patch.object(cli, "load_convo", lambda p: []), \
+             mock.patch.object(cli, "convo_file_path", lambda: "/tmp/c.json"):
+            self.assertEqual(cli.main(["--prewarm"]), 1)
+
+
 class TestSpeechSourceFailures(unittest.TestCase):
     """A dead system mic is terminal; a stalled serial link retries, then stops."""
 
