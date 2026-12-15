@@ -116,15 +116,27 @@ def main(argv=None):
     # Prewarm AFTER loading history so the startup prefill includes the exact saved
     # prefix the first turn will send. Previously only system+reference were warmed, so
     # the first turn after a resume re-prefilled all loaded turns (~4.5s for 8 turns).
-    # Runs before opening the audio source, overlapping mic/UART setup.
+    warmup_threads = []
     if not args.no_preload and settings.PRELOAD:
-        start_llm_warmup(history=conv)
+        warmup_threads.append(start_llm_warmup(history=conv))
 
     # Persistent whisper-server (WHISPER_CPP_SERVER=1): load the model in the background
     # so the first utterance is not the one paying for it. No-op for the Apple backend.
     if not use_apple_stt and settings.WHISPER_CPP_SERVER:
-        threading.Thread(target=prestart_whisper_server,
-                         name="whisper-server-warmup", daemon=True).start()
+        whisper_thread = threading.Thread(target=prestart_whisper_server,
+                                          name="whisper-server-warmup", daemon=True)
+        whisper_thread.start()
+        warmup_threads.append(whisper_thread)
+
+    # Keep the microphone/UART closed until the model is loaded. Listening during a cold
+    # start only captures an utterance that then sits in STT/ask_ai waiting for the
+    # prefill anyway, and the user gets no sign why nothing is happening.
+    pending = [t for t in warmup_threads if t is not None and t.is_alive()]
+    if pending:
+        print("[MIC] Waiting for the model to load before listening...", flush=True)
+        for t in pending:
+            t.join()
+        print("[MIC] Model ready; opening audio source.", flush=True)
 
     if settings.USE_UART or args.use_system_mic:
         # All conversations going through the STT engine are CONVERSATIONS, not one-off msgs.

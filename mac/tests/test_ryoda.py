@@ -1267,6 +1267,99 @@ class TestCliWarmupHistory(unittest.TestCase):
         self.assertEqual(seen["history"], loaded)
 
 
+class TestMicWaitsForModelLoad(unittest.TestCase):
+    def test_mic_not_opened_until_warmup_finishes(self):
+        import threading
+        from unittest import mock
+        import ryoda.cli as cli
+
+        gate = threading.Event()
+        order = []
+
+        def fake_warmup(**kwargs):
+            gate.wait(5)
+            order.append("warmup-done")
+            return True
+
+        def fake_start(**kwargs):
+            t = threading.Thread(target=fake_warmup, daemon=True)
+            t.start()
+            return t
+
+        class FakeSource:
+            def __init__(self, *a, **k):
+                order.append("mic-open")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def utterance(self):
+                return b"\x00" * 640
+
+        timer = threading.Timer(0.15, gate.set)
+        timer.start()
+        try:
+            with mock.patch.object(cli, "SystemMicSpeechSource", FakeSource), \
+                 mock.patch.object(cli, "start_llm_warmup", fake_start), \
+                 mock.patch.object(cli, "prestart_whisper_server", lambda: None), \
+                 mock.patch.object(cli, "speech_conversation_mode", lambda *a, **k: None), \
+                 mock.patch.object(cli, "convo_file_path", lambda: "/tmp/c.json"), \
+                 mock.patch.object(cli, "load_convo", lambda p: []), \
+                 mock.patch.object(cli.settings, "USE_UART", True), \
+                 mock.patch.object(cli.settings, "WHISPER_CPP_SERVER", False):
+                cli.main(["--use-system-mic"])
+        finally:
+            timer.cancel()
+
+        self.assertEqual(order, ["warmup-done", "mic-open"])
+
+    def test_mic_waits_for_whisper_server_too(self):
+        import threading
+        from unittest import mock
+        import ryoda.cli as cli
+
+        gate = threading.Event()
+        order = []
+
+        def fake_prestart():
+            gate.wait(5)
+            order.append("whisper-ready")
+            return True
+
+        class FakeSource:
+            def __init__(self, *a, **k):
+                order.append("mic-open")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def utterance(self):
+                return b"\x00" * 640
+
+        timer = threading.Timer(0.15, gate.set)
+        timer.start()
+        try:
+            with mock.patch.object(cli, "SystemMicSpeechSource", FakeSource), \
+                 mock.patch.object(cli, "start_llm_warmup", lambda **k: None), \
+                 mock.patch.object(cli, "prestart_whisper_server", fake_prestart), \
+                 mock.patch.object(cli, "speech_conversation_mode", lambda *a, **k: None), \
+                 mock.patch.object(cli, "convo_file_path", lambda: "/tmp/c.json"), \
+                 mock.patch.object(cli, "load_convo", lambda p: []), \
+                 mock.patch.object(cli.settings, "USE_UART", True), \
+                 mock.patch.object(cli.settings, "WHISPER_CPP_SERVER", True):
+                cli.main(["--use-system-mic"])
+        finally:
+            timer.cancel()
+
+        self.assertEqual(order, ["whisper-ready", "mic-open"])
+
+
 class TestNoPersistentHistory(unittest.TestCase):
     def test_default_does_not_load_or_save_history(self):
         from unittest import mock
