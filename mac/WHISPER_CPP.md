@@ -45,14 +45,27 @@ sh ./models/download-ggml-model.sh small.en
 | `WHISPER_CPP_LANGUAGE` | `en` | ISO-639-1; `auto` to auto-detect |
 | `WHISPER_CPP_THREADS` | `4` | `whisper-cli -t` (≈ physical cores) |
 | `STT_LANGUAGE` | _(unset)_ | overrides `WHISPER_CPP_LANGUAGE` (optional ISO-639-1) |
-| `STT_TIMEOUT` | `120` | whisper-cli wall-clock seconds |
+| `STT_TIMEOUT` | `120` | whisper-cli / whisper-server request timeout in seconds |
+| `WHISPER_CPP_SERVER` | `1` | keep a persistent `whisper-server` running (model loaded once); `0` = one-shot `whisper-cli` per utterance |
+| `WHISPER_CPP_SERVER_URL` | _(unset)_ | talk to an already-running server (e.g. `http://127.0.0.1:8081`) instead of spawning one |
+| `WHISPER_CPP_SERVER_HOST` | `127.0.0.1` | bind host for the spawned server |
+| `WHISPER_CPP_SERVER_PORT` | `8081` | bind port for the spawned server |
+| `WHISPER_CPP_SERVER_START_TIMEOUT` | `60` | seconds to wait for the server to accept connections |
 
 **Removed on this branch:** `STT_URL`, `STT_TOKEN`, `STT_MODEL` (ElevenLabs cloud). `transcribe()`
 still accepts `token`/`url` kwargs but ignores them.
 
 ## How it works
 
-`ryoda/stt.py::transcribe(pcm, ...)` wraps raw s16le 16 kHz mono PCM in a temp WAV and runs:
+By default `ryoda/stt.py::transcribe(pcm, ...)` keeps one `whisper-server` process alive for
+the whole app run, started in a background thread at app startup from the binary next to
+`whisper-cli`. Each utterance is one multipart `POST /inference` with the WAV and
+`audio_ctx`, `language`, `prompt`, `temperature=0`. The model stays loaded, so short
+utterances take ~0.6-0.8 s instead of ~1.5 s. On any startup/request failure it prints one
+warning and falls back to `whisper-cli` automatically; set `WHISPER_CPP_SERVER=0` to force
+the one-shot path. The server is terminated on exit.
+
+The one-shot fallback wraps raw s16le 16 kHz mono PCM in a temp WAV and runs:
 
 ```
 whisper-cli -m <model> -f <tmp.wav> -l <lang> -t <threads> -nt -np -otxt -of <tmpbase>

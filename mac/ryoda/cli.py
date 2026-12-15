@@ -2,6 +2,7 @@
 import argparse
 import signal
 import sys
+import threading
 
 from . import settings
 from .audio import get_wav
@@ -10,6 +11,7 @@ from .conversation import (conversation_mode, request_shutdown, speech_conversat
 from .llm import ask_ai, build_messages, start_llm_warmup, warmup_llm
 from .mic import MicError, SystemMicSpeechSource
 from .persistence import convo_file_path, load_convo, save_convo
+from .stt import prestart_server as prestart_whisper_server
 from .stt import transcribe
 from .stt_apple import announce_backend as announce_apple_stt
 from .stt_apple import transcribe as apple_transcribe
@@ -117,6 +119,12 @@ def main(argv=None):
     # Runs before opening the audio source, overlapping mic/UART setup.
     if not args.no_preload and settings.PRELOAD:
         start_llm_warmup(history=conv)
+
+    # Persistent whisper-server (WHISPER_CPP_SERVER=1): load the model in the background
+    # so the first utterance is not the one paying for it. No-op for the Apple backend.
+    if not use_apple_stt and settings.WHISPER_CPP_SERVER:
+        threading.Thread(target=prestart_whisper_server,
+                         name="whisper-server-warmup", daemon=True).start()
 
     if settings.USE_UART or args.use_system_mic:
         # All conversations going through the STT engine are CONVERSATIONS, not one-off msgs.

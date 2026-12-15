@@ -97,6 +97,16 @@ WHISPER_CPP_THREADS = env_int("WHISPER_CPP_THREADS", 4)               # whisper-
 # prepended to every decode and can bias silence/noise into those words, so it is
 # off by default. Max ~half the text context.
 WHISPER_CPP_PROMPT = os.environ.get("WHISPER_CPP_PROMPT") or ""
+# Persistent `whisper-server` (model stays loaded -> no ~1s model load per utterance).
+# ON by default on this branch: measured 0.6-0.8s per utterance vs 1.3-1.6s for the
+# one-shot CLI. If the server cannot start or a request fails, transcribe() falls back
+# to whisper-cli automatically. Set WHISPER_CPP_SERVER=0 to force the CLI path.
+WHISPER_CPP_SERVER = env_bool("WHISPER_CPP_SERVER", True)
+# Point at an already-running server to skip spawning one (e.g. a shared instance).
+WHISPER_CPP_SERVER_URL = os.environ.get("WHISPER_CPP_SERVER_URL", "").strip().rstrip("/")
+WHISPER_CPP_SERVER_HOST = os.environ.get("WHISPER_CPP_SERVER_HOST", "127.0.0.1")
+WHISPER_CPP_SERVER_PORT = env_int("WHISPER_CPP_SERVER_PORT", 8081)
+WHISPER_CPP_SERVER_START_TIMEOUT = env_float("WHISPER_CPP_SERVER_START_TIMEOUT", 60.0)
 STT_LANGUAGE = os.environ.get("STT_LANGUAGE") or None         # optional ISO-639-1; overrides WHISPER_CPP_LANGUAGE
 STT_TIMEOUT = env_float("STT_TIMEOUT", 120.0)                 # whisper-cli wall-clock seconds (local can be slower)
 # Removed on this branch: STT_URL / STT_TOKEN / STT_MODEL (ElevenLabs cloud). Nothing is sent off-device.

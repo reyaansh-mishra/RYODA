@@ -50,6 +50,10 @@ class TestTranscribe(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.model = Path(self.tmp.name) / "ggml-small.en.bin"
         self.model.write_bytes(b"fake-model")
+        # These tests exercise the one-shot CLI path; the server has its own test file.
+        p = mock.patch.object(stt.settings, "WHISPER_CPP_SERVER", False)
+        p.start()
+        self.addCleanup(p.stop)
 
     def _run(self, *, returncode=0, stdout="", stderr="", write_text=" hello world \n",
              which="/fake/whisper-cli", side_effect=None, **t_kwargs):
@@ -180,7 +184,8 @@ class TestLoopRecovery(unittest.TestCase):
             model = Path(d) / "ggml-small.en.bin"
             model.write_bytes(b"fake-model")
             with mock.patch.object(stt.shutil, "which", return_value="/fake/whisper-cli"), \
-                 mock.patch.object(stt.subprocess, "run", side_effect=fake_run):
+                 mock.patch.object(stt.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(stt.settings, "WHISPER_CPP_SERVER", False):
                 text = stt.transcribe(b"\x00\x00" * 16000 * 12, model=str(model))
         return text, calls
 
